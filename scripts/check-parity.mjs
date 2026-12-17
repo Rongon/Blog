@@ -1,5 +1,5 @@
 /**
- * 两版一致性检查：优化后（/Blog/）与优化前（/Blog/naive/）的**静态文字**必须逐字相同。
+ * 两版一致性检查：优化后（/）与优化前（/naive/）的**静态文字**必须逐字相同。
  *
  * 为什么需要这个东西
  * ---------------
@@ -24,8 +24,8 @@
  *
  * 用法
  * ----
- *   node scripts/check-parity.mjs                 # 默认检查 ./dist，挂在 /Blog/ 下
- *   node scripts/check-parity.mjs dist /Blog/     # 指定产物目录与 base
+ *   node scripts/check-parity.mjs                 # 默认检查 ./dist，挂在 / 下
+ *   node scripts/check-parity.mjs dist /          # 指定产物目录与 base
  *   CHROME_PATH=... node scripts/check-parity.mjs # 手动指定浏览器
  */
 
@@ -41,7 +41,7 @@ import { extname, join, resolve } from 'node:path'
  * ------------------------------------------------------------------ */
 
 const DIST = resolve(process.argv[2] ?? 'dist')
-const BASE = (process.argv[3] ?? '/Blog/').replace(/\/?$/, '/')
+const BASE = (process.argv[3] ?? '/').replace(/\/?$/, '/')
 
 /**
  * 两档视口都要比。
@@ -281,6 +281,12 @@ async function openPage(port, localOrigin, viewport) {
   const cdp = await Cdp.connect(target.webSocketDebuggerUrl)
 
   await cdp.send('Page.enable')
+  // /login 页一挂载就会自动整页跳到 /api/auth/github/login（去 GitHub 授权）。
+  // 这里在新文档里预置它的「刚跳过一次」标记，让页面留在原地，才能比静态文字。
+  // 只影响这个标记，不影响要比较的任何内容。
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+    source: "try{sessionStorage.setItem('p2026:login-started','1')}catch(e){}",
+  })
   // 视口。移动端还要开触摸 + 换 UA —— 有些样式和事件分支认的是 UA，不只是宽度。
   await cdp.send('Emulation.setDeviceMetricsOverride', {
     width: viewport.width,
@@ -655,7 +661,7 @@ async function main() {
   const keys = ['themeBefore', 'themeAfter', 'themeLabel', 'login', 'filterAfter', 'comments']
   const ctlDiffs = keys.filter((k) => flatten(controlsFast[k]) !== flatten(controlsNaive[k]))
   // 版本开关不比「相等」，比「各自指对了对面」：
-  // 优化后那一页的链接要指向 /Blog/naive/，优化前那一页要指回 /Blog/。
+  // 优化后那一页的链接要指向 /naive/，优化前那一页要指回 /。
   // （flatten() 会把 /naive/ 前缀抹平，直接用它会把这个差异也抹掉，所以这里单独比。）
   const switchSame =
     controlsFast.switchLink?.href === `${BASE}naive/` &&

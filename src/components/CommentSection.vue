@@ -121,8 +121,6 @@ async function onSubmit() {
       postSlug: props.postSlug,
       body: text,
       clientId,
-      authorId: user.id,
-      authorName: auth.displayName,
     })
 
     // 用服务端返回的真实数据替换掉本地临时那条。

@@ -5,16 +5,18 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
-    "build:only": "vite build",
+    "dev:api": "node scripts/dev-api.mjs",
+    "build": "vue-tsc --noEmit && vite build && vite build --mode naive && node scripts/copy-naive-images.mjs && node scripts/merge-naive.mjs",
+    "build:only": "vite build && vite build --mode naive && node scripts/copy-naive-images.mjs && node scripts/merge-naive.mjs",
     "typecheck": "vue-tsc --noEmit",
-    "check:parity": "node scripts/check-parity.mjs dist /Blog/",
+    "check:parity": "node scripts/check-parity.mjs dist /",
     "preview": "vite preview"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.117.3",
+    "@edgeone/makers-pg": "^0.0.2",
     "axios": "^1.20.0",
     "element-plus": "^2.14.7",
+    "express": "^5.3.0",
     "pinia": "^4.0.3",
     "vue": "^3.5.43",
     "vue-router": "^5.4.0"

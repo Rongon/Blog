@@ -1,0 +1,401 @@
+/**
+ * 博客后端 API（Express，跑在 EdgeOne Makers 的 Node Functions 上）。
+ *
+ * 【它是什么】
+ * 只做一件事：把原来放在 Supabase 里的「登录 + 评论」搬到自己写的接口里，
+ * 数据存进 EdgeOne 内置的 PostgreSQL（通过 @edgeone/makers-pg 的 HTTPS Data API 访问）。
+ *
+ * 【路由前缀】这个文件所在的目录名是 api，EdgeOne 框架模式会把 /api 前缀剥掉，
+ * 所以这里写的路由都不带 /api（本地开发脚本会把整个 app 挂到 /api 上，两边一致）。
+ *
+ * 【为什么不用 RLS 了】数据库是服务端私钥访问（sk_...），不走用户 JWT，
+ * 所以权限判断必须写在代码里：没登录不能评论，删评论只能删自己的。
+ * 这跟 Supabase 时「数据库层的安全策略」是同一个问题，换了个地方写。
+ */
+
+import express from 'express'
+import { randomBytes } from 'node:crypto'
+import { getDb } from './lib/db.js'
+import { parseCookies, serializeCookie, clearCookie } from './lib/cookie.js'
+import { signToken, verifyToken } from './lib/jwt.js'
+import { buildAuthorizeUrl, exchangeCode, fetchGithubUser } from './lib/github.js'
+import { checkBannedWords, isUuid, isPostSlug, MAX_COMMENT_LENGTH } from './lib/validation.js'
+
+const AUTH_COOKIE = 'p2026_auth'
+const HINT_COOKIE = 'p2026_signed_in'
+const STATE_COOKIE = 'p2026_oauth_state'
+const TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
+const STATE_TTL_SECONDS = 10 * 60
+
+const app = express()
+app.disable('x-powered-by')
+app.use(express.json({ limit: '32kb' }))
+
+/* ---------------------------------------------------------------
+ * 小工具
+ * ------------------------------------------------------------- */
+
+function siteUrl() {
+  return String(process.env.SITE_URL || '').replace(/\/+$/, '')
+}
+
+function isSecure() {
+  return siteUrl().startsWith('https://')
+}
+
+function fail(res, status, code, message) {
+  return res.status(status).json({ error: { code, message } })
+}
+
+/** 从请求里读登录态（验 JWT，不查库）。没登录返回 null。 */
+function readSession(req) {
+  const cookies = parseCookies(req.headers.cookie)
+  const token = cookies[AUTH_COOKIE]
+  if (!token) return null
+  const payload = verifyToken(token, process.env.JWT_SECRET)
+  if (!payload || typeof payload.sub !== 'string') return null
+  return payload
+}
+
+function displayName(user) {
+  const name = typeof user.name === 'string' ? user.name.trim() : ''
+  return name || user.login || '匿名'
+}
+
+/** 数据库里的用户行 → 给前端的 shape */
+function shapeUser(row) {
+  return {
+    id: row.id,
+    login: row.login,
+    name: row.name ?? null,
+    avatarUrl: row.avatar_url ?? null,
+  }
+}
+
+function shapeComment(row, user) {
+  return {
+    id: row.id,
+    postSlug: row.post_slug,
+    authorId: row.user_id,
+    authorName: user ? displayName(user) : '匿名',
+    body: row.content,
+    createdAt: row.created_at,
+    clientId: row.client_id ?? '',
+  }
+}
+
+/* ---------------------------------------------------------------
+ * GitHub OAuth
+ * ------------------------------------------------------------- */
+
+app.get('/auth/github/login', (req, res) => {
+  const clientId = process.env.GITHUB_CLIENT_ID
+  const site = siteUrl()
+  if (!clientId || !process.env.GITHUB_CLIENT_SECRET || !process.env.JWT_SECRET || !site) {
+    return fail(res, 500, 'NOT_CONFIGURED', '登录服务还没配置好。')
+  }
+
+  const state = randomBytes(24).toString('hex')
+  const secure = isSecure()
+  res.setHeader('Set-Cookie', [
+    serializeCookie(STATE_COOKIE, state, {
+      path: '/api/auth',
+      maxAge: STATE_TTL_SECONDS,
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure,
+    }),
+  ])
+
+  return res.redirect(
+    302,
+    buildAuthorizeUrl({
+      clientId,
+      redirectUri: `${site}/api/auth/github/callback`,
+      state,
+    }),
+  )
+})
+
+app.get('/auth/github/callback', async (req, res) => {
+  const code = typeof req.query.code === 'string' ? req.query.code : ''
+  const state = typeof req.query.state === 'string' ? req.query.state : ''
+  const cookies = parseCookies(req.headers.cookie)
+  const expected = cookies[STATE_COOKIE]
+
+  if (!code || !state || !expected || state !== expected) {
+    return fail(res, 400, 'INVALID', '登录请求已失效，请重新点一次「登录」。')
+  }
+
+  const site = siteUrl()
+  if (!site) return fail(res, 500, 'NOT_CONFIGURED', '登录服务还没配置好。')
+
+  try {
+    const accessToken = await exchangeCode({
+      clientId: process.env.GITHUB_CLIENT_ID,
+      clientSecret: process.env.GITHUB_CLIENT_SECRET,
+      code,
+      redirectUri: `${site}/api/auth/github/callback`,
+    })
+    const gh = await fetchGithubUser(accessToken)
+
+    const db = getDb()
+    // 先按 github_id 找，找不到再插入。按唯一键「upsert」而不是主键 upsert：
+    // SDK 的 upsert 只按主键合并，而 github_id 不是主键。
+    const found = await db
+      .from('users')
+      .select('id, github_id, login, name, avatar_url')
+      .eq('github_id', gh.githubId)
+      .maybeSingle()
+    if (found.error) throw found.error
+
+    let row = found.data
+    if (row) {
+      // 昵称/头像可能变了，顺手更新
+      const updated = await db
+        .from('users')
+        .update({ login: gh.login, name: gh.name, avatar_url: gh.avatarUrl })
+        .eq('id', row.id)
+        .select('id, github_id, login, name, avatar_url')
+        .single()
+      if (updated.error) throw updated.error
+      row = updated.data
+    } else {
+      const inserted = await db
+        .from('users')
+        .insert({
+          github_id: gh.githubId,
+          login: gh.login,
+          name: gh.name,
+          avatar_url: gh.avatarUrl,
+        })
+        .select('id, github_id, login, name, avatar_url')
+        .single()
+      if (inserted.error) {
+        // 并发下另一个请求刚插入了同一个 github_id：按唯一约束冲突处理，再查一次
+        if (inserted.error.code === '23505') {
+          const again = await db
+            .from('users')
+            .select('id, github_id, login, name, avatar_url')
+            .eq('github_id', gh.githubId)
+            .single()
+          if (again.error) throw again.error
+          row = again.data
+        } else {
+          throw inserted.error
+        }
+      } else {
+        row = inserted.data
+      }
+    }
+
+    const token = signToken({ sub: row.id, login: row.login, name: row.name ?? '' }, process.env.JWT_SECRET, TOKEN_TTL_SECONDS)
+    const secure = isSecure()
+    res.setHeader('Set-Cookie', [
+      serializeCookie(AUTH_COOKIE, token, {
+        path: '/',
+        maxAge: TOKEN_TTL_SECONDS,
+        httpOnly: true,
+        sameSite: 'Lax',
+        secure,
+      }),
+      // 给前端「同步看一眼有没有登录过」用的小标记：不是凭证，不含身份信息，
+      // 只用来决定要不要把 AuthMenu 这个异步组件挂上去（优化项 8 的那套）。
+      serializeCookie(HINT_COOKIE, '1', {
+        path: '/',
+        maxAge: TOKEN_TTL_SECONDS,
+        httpOnly: false,
+        sameSite: 'Lax',
+        secure,
+      }),
+      clearCookie(STATE_COOKIE, { path: '/api/auth', secure }),
+    ])
+
+    return res.redirect(302, `${site}/`)
+  } catch (err) {
+    console.error('[auth/github/callback]', err)
+    return fail(res, 502, 'UNKNOWN', 'GitHub 登录没能完成，请再试一次。')
+  }
+})
+
+/* ---------------------------------------------------------------
+ * 登录态
+ * ------------------------------------------------------------- */
+
+app.get('/auth/me', async (req, res) => {
+  const session = readSession(req)
+  if (!session) return fail(res, 401, 'UNAUTHORIZED', '还没登录。')
+
+  try {
+    const db = getDb()
+    const found = await db
+      .from('users')
+      .select('id, github_id, login, name, avatar_url')
+      .eq('id', session.sub)
+      .maybeSingle()
+    if (found.error) throw found.error
+    if (!found.data) return fail(res, 401, 'UNAUTHORIZED', '登录状态已失效，请重新登录。')
+    return res.json({ user: shapeUser(found.data) })
+  } catch (err) {
+    console.error('[auth/me]', err)
+    return fail(res, 500, 'UNKNOWN', '服务器出了点问题，稍后重试。')
+  }
+})
+
+app.post('/auth/logout', (req, res) => {
+  const secure = isSecure()
+  res.setHeader('Set-Cookie', [
+    clearCookie(AUTH_COOKIE, { path: '/', secure }),
+    clearCookie(HINT_COOKIE, { path: '/', httpOnly: false, secure }),
+  ])
+  return res.status(204).end()
+})
+
+/* ---------------------------------------------------------------
+ * 评论
+ * ------------------------------------------------------------- */
+
+app.get('/comments', async (req, res) => {
+  const postSlug = typeof req.query.post === 'string' ? req.query.post : ''
+  if (!isPostSlug(postSlug)) return fail(res, 400, 'INVALID', '文章参数不对。')
+
+  try {
+    const db = getDb()
+    const rows = await db
+      .from('comments')
+      .select('id, created_at, post_slug, user_id, content, client_id')
+      .eq('post_slug', postSlug)
+      .order('created_at', { ascending: false })
+      .limit(200)
+    if (rows.error) throw rows.error
+
+    const userIds = [...new Set((rows.data ?? []).map((r) => r.user_id))]
+    const usersById = new Map()
+    if (userIds.length > 0) {
+      const users = await db.from('users').select('id, login, name').in('id', userIds)
+      if (users.error) throw users.error
+      for (const u of users.data ?? []) usersById.set(u.id, u)
+    }
+
+    return res.json({
+      comments: (rows.data ?? []).map((r) => shapeComment(r, usersById.get(r.user_id))),
+    })
+  } catch (err) {
+    console.error('[comments GET]', err)
+    return fail(res, 500, 'UNKNOWN', '加载评论失败，稍后重试。')
+  }
+})
+
+app.post('/comments', async (req, res) => {
+  const session = readSession(req)
+  if (!session) return fail(res, 401, 'UNAUTHORIZED', '登录状态过期了，重新登录一下。')
+
+  const body = req.body ?? {}
+  const postSlug = typeof body.postSlug === 'string' ? body.postSlug : ''
+  const text = typeof body.body === 'string' ? body.body.trim() : ''
+  const clientId = typeof body.clientId === 'string' ? body.clientId.trim().slice(0, 100) : ''
+
+  if (!isPostSlug(postSlug)) return fail(res, 400, 'INVALID', '文章参数不对。')
+  if (!text) return fail(res, 400, 'EMPTY', '评论不能是空的。')
+  if (text.length > MAX_COMMENT_LENGTH) return fail(res, 400, 'TOO_LONG', `最多 ${MAX_COMMENT_LENGTH} 个字。`)
+  const banned = checkBannedWords(text)
+  if (!banned.ok) return fail(res, 400, 'BANNED', `内容里有不允许出现的词（${banned.word}），改一下再发。`)
+  if (!clientId) return fail(res, 400, 'INVALID', '幂等键缺失，刷新页面再试。')
+
+  const db = getDb()
+  const INSERT_COLS = 'id, created_at, post_slug, user_id, content, client_id'
+
+  // 先查幂等：同一个人、同一个 client_id 已经写过 → 直接返回那条（重试不算失败）
+  async function findExisting() {
+    const existing = await db
+      .from('comments')
+      .select(INSERT_COLS)
+      .eq('user_id', session.sub)
+      .eq('client_id', clientId)
+      .maybeSingle()
+    if (existing.error) throw existing.error
+    return existing.data ? shapeComment(existing.data, { login: session.login, name: session.name }) : null
+  }
+
+  try {
+    const already = await findExisting()
+    if (already) return res.status(200).json({ comment: already })
+  } catch (err) {
+    console.error('[comments POST] lookup', err)
+    return fail(res, 500, 'UNKNOWN', '请求失败了，稍后重试。')
+  }
+
+  try {
+    const inserted = await db
+      .from('comments')
+      .insert({ post_slug: postSlug, user_id: session.sub, content: text, client_id: clientId })
+      .select(INSERT_COLS)
+      .single()
+    if (inserted.error) throw inserted.error
+    return res.status(201).json({
+      comment: shapeComment(inserted.data, { login: session.login, name: session.name }),
+    })
+  } catch (err) {
+    const message = String(err?.message || '')
+    const code = err?.code
+
+    // 并发重试 / 频率限制：先看那条是不是已经写进去了（和原来 supabase 版本的兜底一致）
+    try {
+      const existing = await findExisting()
+      if (existing) return res.status(200).json({ comment: existing })
+    } catch {
+      /* 查询也失败就按下面的错误映射处理 */
+    }
+
+    if (message.includes('RATE_LIMITED')) {
+      return fail(res, 429, 'RATE_LIMITED', '发得太快了，等 30 秒再发下一条。')
+    }
+    if (code === '23505') return fail(res, 409, 'DUPLICATE', '这条评论已经发出去了。')
+    if (code === '23514') return fail(res, 400, 'INVALID', `内容长度不对（1–${MAX_COMMENT_LENGTH} 字）。`)
+    if (code === '42501') return fail(res, 403, 'FORBIDDEN', '没有权限做这件事。')
+
+    console.error('[comments POST]', err)
+    return fail(res, 500, 'UNKNOWN', '请求失败了，稍后重试。')
+  }
+})
+
+app.delete('/comments/:id', async (req, res) => {
+  const session = readSession(req)
+  if (!session) return fail(res, 401, 'UNAUTHORIZED', '登录状态过期了，重新登录一下。')
+  if (!isUuid(req.params.id)) return fail(res, 400, 'INVALID', '评论 id 不对。')
+
+  try {
+    const db = getDb()
+    const deleted = await db
+      .from('comments')
+      .delete()
+      .eq('id', req.params.id)
+      .eq('user_id', session.sub)
+      .select('id')
+    if (deleted.error) throw deleted.error
+    if (!deleted.data || deleted.data.length === 0) {
+      // 删不到只有两种可能：评论不存在，或者不是自己的。
+      // 两种情况对外用同一句话，不泄露「这条评论存在但不归你」。
+      return fail(res, 403, 'FORBIDDEN', '没有权限删这条评论。')
+    }
+    return res.status(204).end()
+  } catch (err) {
+    console.error('[comments DELETE]', err)
+    return fail(res, 500, 'UNKNOWN', '删除失败了，稍后重试。')
+  }
+})
+
+/* ---------------------------------------------------------------
+ * 兜底
+ * ------------------------------------------------------------- */
+
+app.use((req, res) => fail(res, 404, 'NOT_FOUND', '接口不存在。'))
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, _next) => {
+  // 请求体不是合法 JSON 等出错时落到这里
+  console.error('[api] unhandled', err)
+  return fail(res, 500, 'UNKNOWN', '服务器出了点问题，稍后重试。')
+})
+
+export default app

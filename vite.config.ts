@@ -6,11 +6,10 @@ import markdown from './plugins/markdown.ts'
 const srcDir = fileURLToPath(new URL('./src', import.meta.url))
 
 /**
- * 三个 build mode：
+ * 两个 build mode：
  *
- *   （默认）本地 dev / preview        base = '/'          优化后
- *   ghpages                           base = '/Blog/'     优化后，线上用
- *   naive                             base = '/Blog/naive/'  优化前
+ *   （默认）本地 dev / 线上          base = '/'          优化后
+ *   naive                             base = '/naive/'    优化前
  *
  * 【为什么慢版改成「同一份源码 + 另一个 mode」，不再用 v0-naive 那个 tag】
  * 以前慢版是 tag 的构建产物 —— 代价是它的文案和结构停在了优化前的某一天，
@@ -21,13 +20,10 @@ const srcDir = fileURLToPath(new URL('./src', import.meta.url))
 export default defineConfig(({ mode }) => {
   const naive = mode === 'naive'
 
-  const base = mode === 'ghpages' ? '/Blog/' : naive ? '/Blog/naive/' : '/'
+  const base = naive ? '/naive/' : '/'
 
   return {
-    /**
-     * GitHub Pages 把站点放在 `https://<用户名>.github.io/<仓库名>/` 这个**子路径**下，
-     * 所以产物里所有以 `/` 开头的绝对路径都要带上仓库名前缀，否则全部 404。
-     */
+    // 同一份产物里快版在根，慢版在 /naive/（node scripts/merge-naive.mjs 负责拼起来）。
     base,
 
     plugins: [
@@ -71,6 +67,14 @@ export default defineConfig(({ mode }) => {
 
     server: {
       port: 5173,
+      // 本地联调：/api/* 转发给 scripts/dev-api.mjs（8787）。
+      // 线上是 EdgeOne 同源的函数路由，不需要这段。
+      proxy: {
+        '/api': {
+          target: 'http://127.0.0.1:8787',
+          changeOrigin: false,
+        },
+      },
     },
     preview: {
       port: 4173,

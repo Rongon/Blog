@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>已迁移到 www.nognor.com</title>
+    <meta name="robots" content="noindex" />
+    <link rel="canonical" href="https://www.nognor.com/" />
+    <meta http-equiv="refresh" content="0; url=https://www.nognor.com/" />
+    <script>
+      // GitHub Pages 上的旧地址只留这一个跳转页：/Blog/... → https://www.nognor.com/...
+      // 旧的 /Blog/naive/... 对应新站的 /naive/...（慢版对照），其余路径原样带过去；
+      // 查询串和 hash 也原样保留，免得带 ?category= 之类的深链接丢状态。
+      ;(function () {
+        var rest = location.pathname.replace(/^\/Blog(?=\/|$)/, '')
+        if (!rest) rest = '/'
+        location.replace('https://www.nognor.com' + rest + location.search + location.hash)
+      })()
+    </script>
+  </head>
+  <body>
+    <p>站点已迁移到 <a href="https://www.nognor.com/">www.nognor.com</a>。</p>
+  </body>
+</html>

@@ -2,7 +2,7 @@
 import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from '@/composables/useTheme'
-import { hasOAuthCallback, hasStoredSession } from '@/lib/authStorage'
+import { hasStoredSession } from '@/lib/authStorage'
 import VersionSwitch from '@/components/VersionSwitch.vue'
 
 const { theme, toggleTheme } = useTheme()
@@ -13,10 +13,10 @@ const router = useRouter()
  * 优化项 8 的全部内容：把登录态从首屏关键路径上摘下来。
  *
  * 三件事叠在一起才真的省下字节：
- * 1. 登录 UI 拆成独立组件（`AuthMenu.vue`），Supabase 客户端跟着它走。
+ * 1. 登录 UI 拆成独立组件（`AuthMenu.vue`），登录相关的代码跟着它走。
  * 2. 用 `defineAsyncComponent` 装它 —— 于是它成了一个独立的 chunk，
  *    不再被打进入口包。光做到这一步只是「挪到后面加载」，首页还是会把那 80 KiB 拉下来。
- * 3. 用 `hasStoredSession()` **同步**看一眼 localStorage：没有本地 session 的访客
+ * 3. 用 `hasStoredSession()` **同步**看一眼提示 cookie：没有登录过的访客
  *    连挂载都不挂载，那个 chunk 一次都不会被请求。
  *    绝大多数访客（包括 Lighthouse 的匿名访问）走的都是这条路。
  */
@@ -25,7 +25,7 @@ const AuthMenu = defineAsyncComponent(() => import('@/components/AuthMenu.vue'))
 /**
  * 未登录时那个「登录」按钮：点下去直接开始 GitHub 授权，不经过登录页。
  *
- * 【为什么不用静态 import】这里如果 `import { useAuthStore }`，Supabase SDK 就会被
+ * 【为什么不用静态 import】这里如果 `import { useAuthStore }`，登录 store 就会被
  * 拽回入口包 —— 优化项 8 白做。所以用动态 import：只有真的点了登录，
  * 那一份 chunk 才被下载。未登录访客的常用路径（读文章）一次都不会触发它。
  */
@@ -46,16 +46,16 @@ async function onSignIn() {
   }
 }
 
-// 两种情况要装登录组件：本地已有 session，或者这一页是 OAuth 回调（token 还在 URL 里，
-// 必须让 SDK 跑起来把它解析掉）。后者不加的话，登录回来会永远停在「登录」两个字上。
-const hasSession = ref(hasStoredSession() || hasOAuthCallback())
+// 登录过（提示 cookie 还在）就装登录组件；装上之后它会问 /api/auth/me 确认登录态。
+// 没登录过的访客不装，那个 chunk 一次都不会被请求。
+const hasSession = ref(hasStoredSession())
 
-// 登录成功是以「跳转」收尾的，路由一变就重新看一眼本地 session。
+// 登录成功是以「跳转」收尾的，路由一变就重新看一眼提示 cookie。
 // 没有这一句，登录回来之后顶栏会一直卡在「登录」两个字上。
 watch(
   () => route.fullPath,
   () => {
-    hasSession.value = hasStoredSession() || hasOAuthCallback()
+    hasSession.value = hasStoredSession()
   },
 )
 
@@ -150,7 +150,7 @@ onBeforeUnmount(() => {
            放进导航栏会挤掉 首页/文章 这些真链接，观感也差。 -->
 
       <!-- 登录态是异步的：本地有 session 才去装 AuthMenu（异步 chunk），
-           否则当场渲染一个静态「登录」链接，Supabase SDK 一次都不下载。
+           否则当场渲染一个静态「登录」链接，登录 chunk 一次都不下载。
            宽度固定在外层 .auth 上，两种状态互相切换时不会推动右边的按钮。 -->
       <div class="auth">
         <AuthMenu v-if="hasSession" />

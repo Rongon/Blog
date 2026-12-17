@@ -1,0 +1,81 @@
+-- =============================================================================
+-- Blog · 用户表与评论表（PostgreSQL）
+--
+-- 用法：把整个文件贴到 EdgeOne 控制台「存储 → PostgreSQL → SQL 编辑器」里执行；
+-- 本地装了 PostgreSQL 的话也可以直接执行一遍，用来练 SQL 和看表结构。
+-- 幂等：可以重复执行。
+--
+-- 【和上一版（supabase/schema.sql）的区别】
+-- 上一版靠 RLS（行级安全）在数据库层挡越权：读公开、写要登录、只删自己的。
+-- 现在后端是我们自己的 Express，用服务端私钥走 Data API —— RLS 会被绕过，
+-- 所以那三条规则改写在 Express 里（见 api/）。
+-- 数据库层只留「不依赖用户身份」的约束：字段长度、唯一约束、索引、30 秒限流触发器。
+-- =============================================================================
+
+
+-- -----------------------------------------------------------------------------
+-- 1. 用户表
+--    只接受 GitHub 登录：github_id 是 GitHub 给的用户数字 id（唯一、不会变）。
+--    login / name / avatar_url 是快照，登录时 upsert 覆盖。
+-- -----------------------------------------------------------------------------
+create table if not exists public.users (
+  id          uuid primary key default gen_random_uuid(),
+  github_id   bigint unique not null,
+  login       text not null,
+  name        text,
+  avatar_url  text,
+  created_at  timestamptz not null default now()
+);
+
+
+-- -----------------------------------------------------------------------------
+-- 2. 评论表
+--    评论挂在哪篇文章下用 post_slug（文章是构建期静态文件，没有数据库主键）。
+--    user_id 指向 users.id：用户删了，评论一起删。
+--    client_id 是客户端生成的幂等键：同一个人同一条评论重试时带同一个 client_id，
+--    由唯一约束 (user_id, client_id) 挡掉第二次插入。
+-- -----------------------------------------------------------------------------
+create table if not exists public.comments (
+  id          uuid primary key default gen_random_uuid(),
+  created_at  timestamptz not null default now(),
+  post_slug   text not null,
+  user_id     uuid not null references public.users (id) on delete cascade,
+  content     text not null,
+  client_id   text,
+  constraint comments_content_length check (char_length(content) between 1 and 1000),
+  constraint comments_client_id_unique unique (user_id, client_id)
+);
+
+-- 列表查询是「按文章 + 时间倒序」，索引正好对上这个顺序
+create index if not exists comments_post_slug_created_at_idx
+  on public.comments (post_slug, created_at desc);
+
+
+-- -----------------------------------------------------------------------------
+-- 3. 频率限制：同一个人 30 秒内只能发一条
+--    放数据库层，Express 层也再加一道（两边语义一致，互为兜底）。
+-- -----------------------------------------------------------------------------
+create or replace function public.comments_rate_limit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if exists (
+    select 1
+    from public.comments
+    where user_id = new.user_id
+      and created_at > now() - interval '30 seconds'
+  ) then
+    raise exception 'RATE_LIMITED';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists comments_rate_limit_before_insert on public.comments;
+create trigger comments_rate_limit_before_insert
+  before insert on public.comments
+  for each row
+  execute function public.comments_rate_limit();

@@ -113,3 +113,15 @@ alter table public.login_codes enable row level security;
 drop policy if exists "comments_select_all" on public.comments;
 drop policy if exists "comments_insert_own" on public.comments;
 drop policy if exists "comments_delete_own" on public.comments;
+
+
+-- -----------------------------------------------------------------------------
+-- 6. 服务端角色权限（Supabase）
+--    Data API 用服务端密钥访问时，角色是 service_role。它本来能绕过 RLS，
+--    但表和函数的基本 GRANT 还是要显式给（这个项目新建的表默认没带）。
+--    只给 service_role，不给 anon / authenticated：匿名仍然摸不到这些表。
+-- -----------------------------------------------------------------------------
+grant usage on schema public to service_role;
+grant select, insert, update, delete on public.users, public.comments, public.login_codes
+  to service_role;
+grant execute on function public.comments_rate_limit() to service_role;

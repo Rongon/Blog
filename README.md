@@ -34,17 +34,18 @@
 ## 技术栈
 
 Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按需引入）· SCSS · markdown-it · Shiki · sharp · highlight.js
-后端：EdgeOne Node Functions（Express）· EdgeOne Makers Models（AI 聊天）· Supabase 托管 PostgreSQL（只当数据库，经 @supabase/postgrest-js 走 Data API）
+后端：EdgeOne Node Functions（Express）· EdgeOne Makers Models（AI 聊天）· PostgreSQL（Supabase Data API 或 EdgeOne Makers，由服务端环境变量选择）
 
 ## 功能
 
 - **文章**：Markdown 在**构建期**编译成 HTML 和元数据，Shiki 高亮也只在构建期跑 —— 客户端不下载任何 Markdown 解析器或高亮器
 - **检索**：分页、分类、标签、关键词四维组合筛选，全部条件以 URL query 为唯一数据源，刷新与前进后退都能还原，非法参数自动纠正
 - **评论**：乐观更新（点发表立刻上屏）+ 失败按 id 精确回滚 + `client_id` 幂等键 + 服务端 30 秒限流
-- **登录**：只保留 GitHub OAuth，站内不存密码；顶栏「登录」直接开始授权，不经过中间页
+- **登录**：Web 保留 GitHub OAuth，站内不存密码；顶栏「登录」直接开始授权，不经过中间页。微信小程序用 `wx.login` + 服务端 `jscode2session` 换取本站 Bearer token，详见 `docs/wechat-miniprogram.md`
 - **主题**：报纸/出版风的浅色与深色，跟随系统偏好并记住手动选择；`index.html` 里有一段同步脚本，在样式之前就把主题定好，避免刷新时白闪
 - **响应式**：四档断点（≤1199 / ≤899 / ≤599），图片走 `srcset` + `sizes` 按视口选档，窄屏用右上角三条杠菜单
 - **AI 聊天**：全站右下角悬浮按钮，流式输出 + Markdown/代码高亮（懒加载，不进首页）；多轮上下文只放前端内存；L1 请求校验 + L2 同 IP 限流（EdgeOne Blob 强一致）；Flutter Android 端同日接入同一接口——细节见 `docs/ai-chat.md`
+- **微信小程序**：同级目录 `blog-miniprogram`（uni-app + Vue 3 + TypeScript + Vite），复用文章、评论和 AI 接口；微信用户自填昵称，不做头像上传——接入步骤、数据库迁移与当前验证状态见 `docs/wechat-miniprogram.md`
 
 ## 十项优化（每一步一个 tag）
 
@@ -78,7 +79,7 @@ pnpm typecheck    # 只做类型检查
 
 需要 Node 22+、pnpm 11+（本地构建；线上 EdgeOne 函数运行时是 Node 20）。
 
-后端环境变量写在本机 `.env.local`（已被 `.gitignore` 忽略，模板见 `.env.example`）：`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`JWT_SECRET`、`SITE_URL`、`SUPABASE_URL`、`SUPABASE_SECRET_KEY`、`MAKERS_MODELS_KEY`（AI 聊天必需；`AI_BASE_URL` / `AI_MODEL` 可选，默认 EdgeOne Models 网关与 `@makers/deepseek-flash`）。它们只放服务端环境变量，**不要**加 `VITE_` 前缀；线上的同名变量配在 EdgeOne 控制台。
+后端环境变量写在本机 `.env.local`（已被 `.gitignore` 忽略，模板见 `.env.example`）：`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`JWT_SECRET`、`SITE_URL`、`MAKERS_MODELS_KEY`（AI 聊天必需；`AI_BASE_URL` / `AI_MODEL` 可选，默认 EdgeOne Models 网关与 `@makers/deepseek-flash`）；数据库二选一：`SUPABASE_URL` + `SUPABASE_SECRET_KEY` 或 `MY_PG_URL` + `MY_PG_SECRET_KEY`；微信小程序登录另需 `WECHAT_APPID` + `WECHAT_APP_SECRET`。它们只放服务端环境变量，**不要**加 `VITE_` 前缀；线上的同名变量配在 EdgeOne 控制台。
 
 ### 构建两个版本
 
@@ -121,12 +122,13 @@ cloud-functions/  EdgeOne Node Functions（Express）：api/[[default]].js + lib
 db/schema.sql    数据库 schema（users / comments / login_codes、限流触发器、service_role GRANT）
 supabase/        旧版「前端直连 Supabase」的 schema（历史归档，不再使用）
 perf/           Lighthouse 原始报告（含历史 step 报告与最终 final 报告）
-docs/           ai-chat.md：AI 聊天的接入、L1/L2 防护与实测记录
+docs/           ai-chat.md：AI 聊天的接入、L1/L2 防护与实测记录；wechat-miniprogram.md：小程序登录/昵称/部署步骤与验证现状
 ```
 
 ## 部署
 
 - **线上站点**：EdgeOne Makers，推送 `main` 自动构建（`pnpm build:only`，输出 `dist`）并部署到 https://www.nognor.com/ ，`cloud-functions/` 里的 Node 函数与静态产物一并上线（`/api/*` → `cloud-functions/api/[[default]].js`）。
+- **微信小程序**：独立源码目录 `../blog-miniprogram`，复用上述后端；先执行数据库迁移和微信环境变量配置，再发布读取微信字段的后端，具体顺序见 `docs/wechat-miniprogram.md`。
 - **旧地址**：`.github/workflows/deploy.yml` 只往 GitHub Pages 发一个跳转页（脚本把 `/Blog/*` 映射到新站对应路径）；同一个 workflow 的 verify job 会构建两版并跑 `pnpm check:parity`，不一致就让 CI 失败。
 - **保活**：`.github/workflows/keepalive.yml` 每天（北京时间 11:17）请求一次 `https://www.nognor.com/api/comments?post=types-saved-me-four-times`，让 Supabase 免费项目保持活跃（连续 7 天没有活动会被暂停）。
 

@@ -21,7 +21,14 @@ import { getDb } from './lib/db.js'
 import { parseCookies, serializeCookie, clearCookie } from './lib/cookie.js'
 import { signToken, verifyToken } from './lib/jwt.js'
 import { buildAuthorizeUrl, exchangeCode, fetchGithubUser } from './lib/github.js'
-import { checkBannedWords, isUuid, isPostSlug, MAX_COMMENT_LENGTH } from './lib/validation.js'
+import { exchangeWechatCode, validateWechatCode } from './lib/wechat.js'
+import {
+  checkBannedWords,
+  isUuid,
+  isPostSlug,
+  normalizeNickname,
+  MAX_COMMENT_LENGTH,
+} from './lib/validation.js'
 import {
   AI_MAX_TOKENS,
   AI_TIMEOUT_MS,
@@ -43,6 +50,7 @@ const APP_REDIRECT = 'nognorapp://auth'
 const RN_APP_REDIRECT = 'com.rongon.blog.rn://auth'
 const APP_REDIRECTS = new Set([APP_REDIRECT, RN_APP_REDIRECT])
 const LOGIN_CODE_TTL_SECONDS = 5 * 60
+const USER_COLS = 'id, github_id, login, name, avatar_url, wechat_openid'
 
 const app = express()
 app.disable('x-powered-by')
@@ -67,7 +75,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin)
     res.setHeader('Vary', 'Origin')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
     res.setHeader('Access-Control-Max-Age', '43200')
   }
   if (req.method === 'OPTIONS') return res.status(204).end()
@@ -365,6 +373,82 @@ app.post('/auth/token', async (req, res) => {
  * 登录态
  * ------------------------------------------------------------- */
 
+/**
+ * 微信小程序登录：wx.login 的 code → 服务端 jscode2session 换 openid → 找/建用户 → 7 天 Bearer token。
+ * 一个微信 openid 对应一个 users 行；不复用 GitHub 用户，也不把 openid 当作可展示的 login。
+ */
+app.post('/auth/wechat/login', async (req, res) => {
+  const checkedCode = validateWechatCode(req.body?.code)
+  if (!checkedCode.ok) return fail(res, 400, 'INVALID', '微信登录参数不对，请重新登录。')
+
+  const appId = process.env.WECHAT_APPID
+  const appSecret = process.env.WECHAT_APP_SECRET
+  const jwtSecret = process.env.JWT_SECRET
+  if (!appId || !appSecret || !jwtSecret) {
+    return fail(res, 500, 'NOT_CONFIGURED', '登录服务还没配置好。')
+  }
+
+  let openid
+  try {
+    const result = await exchangeWechatCode({ code: checkedCode.value, appId, appSecret })
+    openid = result.openid
+  } catch (err) {
+    console.error('[auth/wechat/login] jscode2session', err?.wechatErrcode ?? err?.code ?? 'UNKNOWN')
+    if (err?.wechatErrcode === 40029 || err?.wechatErrcode === 40163) {
+      return fail(res, 401, 'INVALID', '微信登录码无效或已过期，请重新登录。')
+    }
+    if (err?.wechatErrcode === 45011) {
+      return fail(res, 429, 'RATE_LIMITED', '微信登录请求太频繁，请稍后再试。')
+    }
+    return fail(res, 502, 'UPSTREAM', '微信登录暂时不可用，请稍后再试。')
+  }
+
+  try {
+    const db = getDb()
+    const found = await db
+      .from('users')
+      .select(USER_COLS)
+      .eq('wechat_openid', openid)
+      .maybeSingle()
+    if (found.error) throw found.error
+
+    let row = found.data
+    if (!row) {
+      const inserted = await db
+        .from('users')
+        .insert({ wechat_openid: openid, login: '微信用户', name: null, avatar_url: null })
+        .select(USER_COLS)
+        .single()
+      if (inserted.error) {
+        if (inserted.error.code === '23505') {
+          const again = await db
+            .from('users')
+            .select(USER_COLS)
+            .eq('wechat_openid', openid)
+            .single()
+          if (again.error) throw again.error
+          row = again.data
+        } else {
+          throw inserted.error
+        }
+      } else {
+        row = inserted.data
+      }
+    }
+    if (!row) throw new Error('微信用户记录为空')
+
+    const token = signToken(
+      { sub: row.id, login: row.login, name: row.name ?? '' },
+      jwtSecret,
+      TOKEN_TTL_SECONDS,
+    )
+    return res.status(200).json({ token, user: shapeUser(row) })
+  } catch (err) {
+    console.error('[auth/wechat/login] db', err?.code || 'UNKNOWN')
+    return fail(res, 500, 'UNKNOWN', '登录没能完成，请再试一次。')
+  }
+})
+
 app.get('/auth/me', async (req, res) => {
   const session = readSession(req)
   if (!session) return fail(res, 401, 'UNAUTHORIZED', '还没登录。')
@@ -384,6 +468,45 @@ app.get('/auth/me', async (req, res) => {
     return fail(res, 500, 'UNKNOWN', '服务器出了点问题，稍后重试。')
   }
 })
+
+/**
+ * 用户自填昵称（微信小程序没有可靠昵称，不做头像）。只改当前登录用户自己的 name。
+ * 评论列表与发表评论都会重新查 users 当前姓名，所以这里同时也发一张带新 name 的 token，
+ * 客户端替换旧 token 后，不必等 7 天过期才看到新昵称。
+ */
+async function updateMyNickname(req, res) {
+  const session = readSession(req)
+  if (!session) return fail(res, 401, 'UNAUTHORIZED', '还没登录。')
+
+  const checkedName = normalizeNickname(req.body?.name)
+  if (!checkedName.ok) return fail(res, 400, checkedName.code, checkedName.message)
+
+  try {
+    const db = getDb()
+    const updated = await db
+      .from('users')
+      .update({ name: checkedName.value })
+      .eq('id', session.sub)
+      .select(USER_COLS)
+      .maybeSingle()
+    if (updated.error) throw updated.error
+    if (!updated.data) return fail(res, 401, 'UNAUTHORIZED', '登录状态已失效，请重新登录。')
+
+    const token = signToken(
+      { sub: updated.data.id, login: updated.data.login, name: updated.data.name ?? '' },
+      process.env.JWT_SECRET,
+      TOKEN_TTL_SECONDS,
+    )
+    return res.json({ token, user: shapeUser(updated.data) })
+  } catch (err) {
+    console.error('[auth/me update]', err?.code || 'UNKNOWN')
+    return fail(res, 500, 'UNKNOWN', '昵称没能保存，稍后重试。')
+  }
+}
+
+// 微信小程序的 wx.request 不把 PATCH 列为合法 method，所以小程序走 PUT；Web/Flutter 仍可走 PATCH。
+app.patch('/auth/me', updateMyNickname)
+app.put('/auth/me', updateMyNickname)
 
 app.post('/auth/logout', (req, res) => {
   const secure = isSecure()
@@ -448,6 +571,27 @@ app.post('/comments', async (req, res) => {
   const db = getDb()
   const INSERT_COLS = 'id, created_at, post_slug, user_id, content, client_id'
 
+  // 昵称是可变资料，不信任 JWT 里签发时的旧 name；也从库里确认用户仍存在。
+  // 同时，微信账号先设昵称再评论（GitHub 账号没有 name 时仍可用 login 展示，不受影响）。
+  let author
+  try {
+    const found = await db
+      .from('users')
+      .select('id, login, name, wechat_openid')
+      .eq('id', session.sub)
+      .maybeSingle()
+    if (found.error) throw found.error
+    if (!found.data) return fail(res, 401, 'UNAUTHORIZED', '登录状态已经失效，请重新登录。')
+    author = found.data
+    const hasName = typeof author.name === 'string' && author.name.trim() !== ''
+    if (author.wechat_openid && !hasName) {
+      return fail(res, 400, 'NICKNAME_REQUIRED', '先设置一个昵称，再来发表评论。')
+    }
+  } catch (err) {
+    console.error('[comments POST] author', err?.code || 'UNKNOWN')
+    return fail(res, 500, 'UNKNOWN', '请求失败了，稍后重试。')
+  }
+
   // 先查幂等：同一个人、同一个 client_id 已经写过 → 直接返回那条（重试不算失败）
   async function findExisting() {
     const existing = await db
@@ -457,7 +601,7 @@ app.post('/comments', async (req, res) => {
       .eq('client_id', clientId)
       .maybeSingle()
     if (existing.error) throw existing.error
-    return existing.data ? shapeComment(existing.data, { login: session.login, name: session.name }) : null
+    return existing.data ? shapeComment(existing.data, author) : null
   }
 
   try {
@@ -476,7 +620,7 @@ app.post('/comments', async (req, res) => {
       .single()
     if (inserted.error) throw inserted.error
     return res.status(201).json({
-      comment: shapeComment(inserted.data, { login: session.login, name: session.name }),
+      comment: shapeComment(inserted.data, author),
     })
   } catch (err) {
     const message = String(err?.message || '')

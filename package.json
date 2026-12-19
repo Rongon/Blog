@@ -9,6 +9,7 @@
     "build": "vue-tsc --noEmit && vite build && vite build --mode naive && node scripts/copy-naive-images.mjs && node scripts/merge-naive.mjs",
     "build:only": "vite build && vite build --mode naive && node scripts/copy-naive-images.mjs && node scripts/merge-naive.mjs",
     "typecheck": "vue-tsc --noEmit",
+    "test:api": "node --test \"cloud-functions/api/__tests__/*.test.mjs\"",
     "check:parity": "node scripts/check-parity.mjs dist /",
     "preview": "vite preview"
   },

@@ -15,17 +15,41 @@
 
 -- -----------------------------------------------------------------------------
 -- 1. 用户表
---    只接受 GitHub 登录：github_id 是 GitHub 给的用户数字 id（唯一、不会变）。
---    login / name / avatar_url 是快照，登录时 upsert 覆盖。
+--    GitHub 用户：github_id 是 GitHub 给的用户数字 id（唯一、不会变）。
+--    微信小程序用户：wechat_openid 是小程序 openid（唯一、不会变），github_id 为 null。
+--    login / name / avatar_url 是快照；GitHub 登录时覆盖，微信用户的 name 由本人设置。
 -- -----------------------------------------------------------------------------
 create table if not exists public.users (
   id          uuid primary key default gen_random_uuid(),
-  github_id   bigint unique not null,
+  github_id   bigint unique,
   login       text not null,
   name        text,
   avatar_url  text,
+  wechat_openid text,
   created_at  timestamptz not null default now()
 );
+
+-- 已有 GitHub 库的增量迁移（重复执行安全）：放开 github_id 必填，并加入小程序身份列。
+alter table public.users alter column github_id drop not null;
+alter table public.users add column if not exists wechat_openid text;
+
+-- 一个微信 openid 只能对应一行；partial 保证历史 GitHub 用户的 null 不参与唯一性。
+create unique index if not exists users_wechat_openid_key
+  on public.users (wechat_openid) where wechat_openid is not null;
+
+-- 每个用户至少有一种可验证身份，不能出现两边都为空的孤儿行。
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'users_identity_present'
+      and conrelid = 'public.users'::regclass
+  ) then
+    alter table public.users
+      add constraint users_identity_present check (github_id is not null or wechat_openid is not null);
+  end if;
+end
+$$;
 
 
 -- -----------------------------------------------------------------------------

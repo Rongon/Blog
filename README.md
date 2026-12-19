@@ -33,8 +33,8 @@
 
 ## 技术栈
 
-Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按需引入）· SCSS · markdown-it · Shiki · sharp
-后端：EdgeOne Node Functions（Express）· Supabase 托管 PostgreSQL（只当数据库，经 @supabase/postgrest-js 走 Data API）
+Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按需引入）· SCSS · markdown-it · Shiki · sharp · highlight.js
+后端：EdgeOne Node Functions（Express）· EdgeOne Makers Models（AI 聊天）· Supabase 托管 PostgreSQL（只当数据库，经 @supabase/postgrest-js 走 Data API）
 
 ## 功能
 
@@ -44,6 +44,7 @@ Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按�
 - **登录**：只保留 GitHub OAuth，站内不存密码；顶栏「登录」直接开始授权，不经过中间页
 - **主题**：报纸/出版风的浅色与深色，跟随系统偏好并记住手动选择；`index.html` 里有一段同步脚本，在样式之前就把主题定好，避免刷新时白闪
 - **响应式**：四档断点（≤1199 / ≤899 / ≤599），图片走 `srcset` + `sizes` 按视口选档，窄屏用右上角三条杠菜单
+- **AI 聊天**：全站右下角悬浮按钮，流式输出 + Markdown/代码高亮（懒加载，不进首页）；多轮上下文只放前端内存；L1 请求校验 + L2 同 IP 限流（EdgeOne Blob 强一致）——细节见 `docs/ai-chat.md`
 
 ## 十项优化（每一步一个 tag）
 
@@ -77,7 +78,7 @@ pnpm typecheck    # 只做类型检查
 
 需要 Node 22+、pnpm 11+（本地构建；线上 EdgeOne 函数运行时是 Node 20）。
 
-后端环境变量写在本机 `.env.local`（已被 `.gitignore` 忽略，模板见 `.env.example`）：`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`JWT_SECRET`、`SITE_URL`、`SUPABASE_URL`、`SUPABASE_SECRET_KEY`。它们只放服务端环境变量，**不要**加 `VITE_` 前缀；线上的同名变量配在 EdgeOne 控制台。
+后端环境变量写在本机 `.env.local`（已被 `.gitignore` 忽略，模板见 `.env.example`）：`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`JWT_SECRET`、`SITE_URL`、`SUPABASE_URL`、`SUPABASE_SECRET_KEY`、`MAKERS_MODELS_KEY`（AI 聊天必需；`AI_BASE_URL` / `AI_MODEL` 可选，默认 EdgeOne Models 网关与 `@makers/deepseek-flash`）。它们只放服务端环境变量，**不要**加 `VITE_` 前缀；线上的同名变量配在 EdgeOne 控制台。
 
 ### 构建两个版本
 
@@ -98,14 +99,14 @@ pnpm check:parity      # 22 条「路由 × 视口」逐页比对 + 移动端交
 
 ```
 src/
-  components/   通用组件（响应式图片、卡片、评论、版本开关、登录态菜单）
+  components/   通用组件（响应式图片、卡片、评论、版本开关、登录态菜单、AI 聊天面板）
   composables/  usePostQuery（URL 作为筛选状态）、useTheme
   data/         文章/项目元数据、图片清单（构建期生成）、违禁词
   layouts/      顶栏 + 移动端菜单
   lib/          asset()（拼 BASE_URL）、authStorage（登录态存储）、prefetchRoutes（路由预取）
   plugins/      element.ts（按需引入）、element.naive.ts（整包）
   router/       index.ts、index.naive.ts（优化前：全静态导入）
-  services/     文章与评论接口（评论走同源 /api）
+  services/     文章与评论接口（评论走同源 /api）、aiChat.ts（SSE 解析）、aiMarkdown.ts、aiHighlight.ts
   stores/       Pinia（登录态、评论）
   styles/       设计变量、全局样式、断点
   views/        页面
@@ -116,10 +117,11 @@ plugins/        markdown.ts：构建期把 Markdown 编译成 HTML
 raw-images/     原始 JPG（不进构建，只作为转 WebP 与「优化前」的输入）
 public/         进构建的静态资源（webp、字体、图标）
 scripts/        优化图片 / 一致性检查 / 双版本合并 / dev-api / 图表 / 跳转页
-cloud-functions/  EdgeOne Node Functions（Express）：api/[[default]].js + lib/
+cloud-functions/  EdgeOne Node Functions（Express）：api/[[default]].js + lib/（lib/db.js 数据库、lib/ai.js AI 校验与限流）
 db/schema.sql    数据库 schema（users / comments / login_codes、限流触发器、service_role GRANT）
 supabase/        旧版「前端直连 Supabase」的 schema（历史归档，不再使用）
 perf/           Lighthouse 原始报告（含历史 step 报告与最终 final 报告）
+docs/           ai-chat.md：AI 聊天的接入、L1/L2 防护与实测记录
 ```
 
 ## 部署

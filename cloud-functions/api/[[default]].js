@@ -39,6 +39,9 @@ const STATE_COOKIE = 'p2026_oauth_state'
 const TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
 const STATE_TTL_SECONDS = 10 * 60
 const APP_REDIRECT = 'nognorapp://auth'
+// React Native 端独占的登录回调（Flutter 仍用 nognorapp://auth）：两个 App 各回各家，不弹选择框。
+const RN_APP_REDIRECT = 'com.rongon.blog.rn://auth'
+const APP_REDIRECTS = new Set([APP_REDIRECT, RN_APP_REDIRECT])
 const LOGIN_CODE_TTL_SECONDS = 5 * 60
 
 const app = express()
@@ -84,13 +87,14 @@ function isSecure() {
 }
 
 /**
- * 登录跳转白名单：不带参数 = 回站点首页；App 传 nognorapp://auth；也可以传站点自身地址。
+ * 登录跳转白名单：不带参数 = 回站点首页；App 传 nognorapp://auth（Flutter）或
+ * com.rongon.blog.rn://auth（React Native）；也可以传站点自身地址。
  * 其他值一律拒绝（防止被当成开放跳转，把 code/state 带到别人站上）。
  */
 function normalizeRedirect(raw) {
   const site = siteUrl()
-  if (raw === APP_REDIRECT) return APP_REDIRECT
   const value = typeof raw === 'string' ? raw.trim() : ''
+  if (APP_REDIRECTS.has(value)) return value
   if (!value) return site ? `${site}/` : ''
   if (site && (value === `${site}/` || value === site)) return `${site}/`
   return ''
@@ -263,8 +267,9 @@ app.get('/auth/github/callback', async (req, res) => {
 
     const secure = isSecure()
 
-    if (target === APP_REDIRECT) {
-      // App 登录：App 不读 cookie，改用 5 分钟有效的一次性登录码（只看 sha256，表泄露也拿不到原码）
+    if (APP_REDIRECTS.has(target)) {
+      // App 登录（Flutter 回 nognorapp://auth，RN 回 com.rongon.blog.rn://auth）：
+      // App 不读 cookie，改用 5 分钟有效的一次性登录码（只看 sha256，表泄露也拿不到原码）
       const codeValue = randomBytes(32).toString('hex')
       const inserted = await db
         .from('login_codes')
@@ -278,7 +283,7 @@ app.get('/auth/github/callback', async (req, res) => {
       if (inserted.error) throw inserted.error
 
       res.setHeader('Set-Cookie', [clearCookie(STATE_COOKIE, { path: '/api/auth', secure })])
-      return res.redirect(302, `${APP_REDIRECT}?code=${codeValue}`)
+      return res.redirect(302, `${target}?code=${codeValue}`)
     }
 
     const token = signToken({ sub: row.id, login: row.login, name: row.name ?? '' }, process.env.JWT_SECRET, TOKEN_TTL_SECONDS)

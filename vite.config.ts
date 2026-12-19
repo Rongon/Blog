@@ -48,6 +48,11 @@ export default defineConfig(({ mode }) => {
                 find: /^@\/components\/VersionSwitch\.vue$/,
                 replacement: fileURLToPath(new URL('./src/components/VersionSwitch.naive.vue', import.meta.url)),
               },
+              // AI 聊天助手不是对照项：慢版换成空壳，也不加载 markdown/高亮相关的 chunk。
+              {
+                find: /^@\/components\/AiChatWidget\.vue$/,
+                replacement: fileURLToPath(new URL('./src/components/AiChatWidget.naive.vue', import.meta.url)),
+              },
             ]
           : []),
         { find: '@', replacement: srcDir },

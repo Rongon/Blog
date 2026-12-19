@@ -63,6 +63,14 @@
   --danger: #b3261e;
   --mark: #dce7f0;
 
+  /* AI 聊天里代码高亮的语义色（纸感配色，深浅两套各定义一次） */
+  --hl-keyword: #9a3412;
+  --hl-string: #0f766e;
+  --hl-number: #065588;
+  --hl-comment: #8a827c;
+  --hl-title: #6d28a8;
+  --hl-attr: #7a5c00;
+
   /* ---------- 排版尺度 ---------- */
   --measure: 720px; /* 正文栏宽：中文约 42 字/行 */
   --wide: 1080px; /* 外框最大宽度 */
@@ -106,6 +114,13 @@
   --data: #2dd4bf;
   --danger: #f0736a;
   --mark: #2b3a4a;
+
+  --hl-keyword: #e7a57b;
+  --hl-string: #5fd3c0;
+  --hl-number: #8ab8e6;
+  --hl-comment: #7c7a76;
+  --hl-title: #c2a6e8;
+  --hl-attr: #d9c27f;
 
   --el-color-primary: #7fb4dd;
   --el-color-primary-light-3: #6a9dc1;

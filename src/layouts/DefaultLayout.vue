@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from '@/composables/useTheme'
 import { hasStoredSession } from '@/lib/authStorage'
 import VersionSwitch from '@/components/VersionSwitch.vue'
+import AiChatWidget from '@/components/AiChatWidget.vue'
 
 const { theme, toggleTheme } = useTheme()
 const route = useRoute()
@@ -191,6 +192,9 @@ onBeforeUnmount(() => {
   <!-- 优化后 / 优化前开关。fixed 定位在导航栏下方右上角，所以放在文档哪个位置都不影响视觉 ——
        放这儿是为了让它只出现一次，且语义上属于「站点外壳」而不是某个页面。 -->
   <VersionSwitch />
+
+  <!-- 全站的 AI 聊天入口。优化前（naive）版本里这个 import 会被 vite alias 换成空壳。 -->
+  <AiChatWidget />
 
   <main>
     <slot />

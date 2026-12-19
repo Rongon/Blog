@@ -26,6 +26,7 @@
     "@types/markdown-it": "^14.2.0",
     "@vitejs/plugin-vue": "^6.0.10",
     "@vue/tsconfig": "^0.9.1",
+    "highlight.js": "^11.13.0",
     "markdown-it": "^15.0.2",
     "sass": "^1.105.1",
     "sharp": "^0.35.5",

@@ -22,6 +22,16 @@ import { parseCookies, serializeCookie, clearCookie } from './lib/cookie.js'
 import { signToken, verifyToken } from './lib/jwt.js'
 import { buildAuthorizeUrl, exchangeCode, fetchGithubUser } from './lib/github.js'
 import { checkBannedWords, isUuid, isPostSlug, MAX_COMMENT_LENGTH } from './lib/validation.js'
+import {
+  AI_MAX_TOKENS,
+  AI_TIMEOUT_MS,
+  aiBaseUrl,
+  aiModel,
+  buildUpstreamMessages,
+  checkAiRateLimit,
+  clientIp,
+  parseAiMessages,
+} from './lib/ai.js'
 
 const AUTH_COOKIE = 'p2026_auth'
 const HINT_COOKIE = 'p2026_signed_in'
@@ -510,6 +520,100 @@ app.delete('/comments/:id', async (req, res) => {
   } catch (err) {
     console.error('[comments DELETE]', err)
     return fail(res, 500, 'UNKNOWN', '删除失败了，稍后重试。')
+  }
+})
+
+/* ---------------------------------------------------------------
+ * AI 聊天（EdgeOne Makers Models，流式）
+ *
+ * 浏览器只调这里，模型的 API Key 只在服务端环境变量里。
+ * 上游返回 OpenAI 兼容的 SSE 流，这里原样透传（不攒包），前端逐行解析。
+ * ------------------------------------------------------------- */
+
+app.post('/ai/chat', async (req, res) => {
+  if (!checkAiRateLimit(clientIp(req))) {
+    return fail(res, 429, 'RATE_LIMITED', '问得有点快，歇一会儿再问吧。')
+  }
+
+  const parsed = parseAiMessages(req.body?.messages)
+  if (!parsed.ok) return fail(res, 400, parsed.code, parsed.message)
+
+  const apiKey = process.env.MAKERS_MODELS_KEY
+  if (!apiKey) return fail(res, 500, 'NOT_CONFIGURED', 'AI 服务还没配置好。')
+
+  const controller = new AbortController()
+  let timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS)
+  const arm = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS)
+  }
+  const cleanup = () => clearTimeout(timer)
+  // 浏览器断开（用户关掉页面/点了停止）时，别让上游继续生成
+  res.on('close', () => {
+    cleanup()
+    controller.abort()
+  })
+
+  let upstream
+  try {
+    upstream = await fetch(`${aiBaseUrl()}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: aiModel(),
+        stream: true,
+        max_tokens: AI_MAX_TOKENS,
+        temperature: 0.7,
+        messages: buildUpstreamMessages(parsed.messages),
+      }),
+      signal: controller.signal,
+    })
+  } catch (err) {
+    cleanup()
+    console.error('[ai/chat] upstream', err)
+    if (res.headersSent) return res.end()
+    return fail(res, 502, 'UPSTREAM', 'AI 暂时连不上，稍后重试。')
+  }
+
+  if (!upstream.ok || !upstream.body) {
+    cleanup()
+    const detail = await upstream.text().catch(() => '')
+    console.error('[ai/chat] upstream', upstream.status, detail.slice(0, 500))
+    if (res.headersSent) return res.end()
+    return fail(res, 502, 'UPSTREAM', 'AI 暂时不可用，稍后重试。')
+  }
+
+  // SSE：不缓冲、不压缩、不缓存。flushHeaders 让浏览器立刻拿到响应头。
+  res.status(200)
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-cache, no-transform')
+  res.setHeader('Connection', 'keep-alive')
+  res.setHeader('X-Accel-Buffering', 'no')
+  if (typeof res.flushHeaders === 'function') res.flushHeaders()
+
+  const reader = upstream.body.getReader()
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      arm()
+      if (res.writableEnded) break
+      res.write(value)
+    }
+  } catch (err) {
+    if (err?.name !== 'AbortError') console.error('[ai/chat] stream', err)
+  } finally {
+    cleanup()
+    try {
+      await reader.cancel()
+    } catch {
+      /* 流已经结束，取消失败无所谓 */
+    }
+    if (!res.writableEnded) res.end()
   }
 })
 

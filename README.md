@@ -44,7 +44,7 @@ Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按�
 - **登录**：只保留 GitHub OAuth，站内不存密码；顶栏「登录」直接开始授权，不经过中间页
 - **主题**：报纸/出版风的浅色与深色，跟随系统偏好并记住手动选择；`index.html` 里有一段同步脚本，在样式之前就把主题定好，避免刷新时白闪
 - **响应式**：四档断点（≤1199 / ≤899 / ≤599），图片走 `srcset` + `sizes` 按视口选档，窄屏用右上角三条杠菜单
-- **AI 聊天**：全站右下角悬浮按钮，流式输出 + Markdown/代码高亮（懒加载，不进首页）；多轮上下文只放前端内存；L1 请求校验 + L2 同 IP 限流（EdgeOne Blob 强一致）——细节见 `docs/ai-chat.md`
+- **AI 聊天**：全站右下角悬浮按钮，流式输出 + Markdown/代码高亮（懒加载，不进首页）；多轮上下文只放前端内存；L1 请求校验 + L2 同 IP 限流（EdgeOne Blob 强一致）；Flutter Android 端同日接入同一接口——细节见 `docs/ai-chat.md`
 
 ## 十项优化（每一步一个 tag）
 

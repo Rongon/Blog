@@ -3,12 +3,14 @@
  *
  * 【它是什么】
  * 只做一件事：把原来放在 Supabase 里的「登录 + 评论」搬到自己写的接口里，
- * 数据存进 EdgeOne 内置的 PostgreSQL（通过 @edgeone/makers-pg 的 HTTPS Data API 访问）。
+ * 数据存进 PostgreSQL —— 现在用的是 Supabase 托管的 PostgreSQL（通过
+ * @supabase/supabase-js 的 HTTPS Data API 访问），但只把 Supabase 当数据库用：
+ * 不用 Supabase Auth，也不依赖 RLS 策略。
  *
  * 【路由前缀】这个文件所在的目录名是 api，EdgeOne 框架模式会把 /api 前缀剥掉，
  * 所以这里写的路由都不带 /api（本地开发脚本会把整个 app 挂到 /api 上，两边一致）。
  *
- * 【为什么不用 RLS 了】数据库是服务端私钥访问（sk_...），不走用户 JWT，
+ * 【为什么不用 RLS 了】数据库是服务端密钥访问（service_role / secret key），不走用户 JWT，
  * 所以权限判断必须写在代码里：没登录不能评论，删评论只能删自己的。
  * 这跟 Supabase 时「数据库层的安全策略」是同一个问题，换了个地方写。
  */

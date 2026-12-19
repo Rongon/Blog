@@ -30,8 +30,8 @@
 | POST | `/api/auth/wechat/login` | 无 | `{ code }` | 200 `{ token, user }` |
 | PUT（小程序）/ PATCH（别名） | `/api/auth/me` | Bearer | `{ name }` | 200 `{ token, user }`；新 token |
 | GET | `/api/auth/me` | Bearer 或 Web Cookie | 无 | 200 `{ user }` |
-| GET | `/api/comments?post=<slug>` | 无 | 查询参数 `post` | 200 评论数组，含 `author.name` 等 |
-| POST | `/api/comments` | Bearer 或 Web Cookie | `{ postSlug, content, clientId }` | 201（新建）/ 200（幂等重放）；返回评论 |
+| GET | `/api/comments?post=<slug>` | 无 | 查询参数 `post` | 200 `{ comments }`，每项含 `id`、`postSlug`、`authorId`、`authorName`、`body`、`createdAt`、`clientId` |
+| POST | `/api/comments` | Bearer 或 Web Cookie | `{ postSlug, body, clientId }` | 201（新建）/ 200（幂等重放）；返回 `{ comment }` |
 | DELETE | `/api/comments/:id` | 同上 | 无 | 204；仅作者本人 |
 | POST | `/api/ai/chat` | 无 | `{ messages }` | SSE 流；沿用原有校验、限流和上游错误码 |
 
@@ -49,14 +49,14 @@
 
 微信换取失败只记录错误分类与微信 `errcode`；不记录 `code`、`session_key`、AppSecret 或带 secret 的请求 URL。
 
-## 4. 上线前必须做的配置
+## 4. 配置与发布状态
 
-以下涉及线上账号和密钥，必须由项目所有者操作；聊天里不要发送 AppSecret 或数据库服务密钥。
+以下涉及线上账号和密钥，必须由项目所有者操作；聊天里不要发送 AppSecret 或数据库服务密钥。2026-12-19 晚项目所有者已在 EdgeOne 配好 `WECHAT_APPID`、`WECHAT_APP_SECRET` 及现有数据库/模型变量，数据库迁移已生效，后端已自动部署；真机预览与正式发布前的平台项仍需所有者完成。
 
 1. **先迁移数据库，再发布读取新列的后端。** 在线上所用的 PostgreSQL 执行 `db/migrations/2026-12-19-wechat-auth.sql`（Supabase 的 SQL Editor 或 EdgeOne PostgreSQL 控制台均按其实际入口操作）。它只做：允许 `users.github_id` 为空、增加 `users.wechat_openid`、为它建唯一索引、加“至少有一种身份”的检查约束。全部可重复执行，不改现有数据。执行后的验证 SQL 可查 `information_schema.columns` / `pg_indexes` / `pg_constraint`。
 2. **在 EdgeOne Makers 的环境变量里增加** `WECHAT_APPID=wx58a6562315d85284`、`WECHAT_APP_SECRET=<公众平台后台的 AppSecret>`；保留现有数据库、JWT、GitHub 等变量。AppSecret 只在服务端。若只配置 EdgeOne 内置 PostgreSQL，则设置 `MY_PG_URL` / `MY_PG_SECRET_KEY`；若配置 Supabase，则设置 `SUPABASE_URL` / `SUPABASE_SECRET_KEY`（两者均有时当前实现优先 Supabase）。
 3. **微信公众平台后台**（`mp.weixin.qq.com`，小程序以管理员/开发者登录）：在开发设置里确认 AppID 为 `wx58a6562315d85284`，把 `https://www.nognor.com` 加入 `request` 合法域名。真机预览/发布要求 HTTPS、备案和合法域名；DevTools 里临时勾“不校验合法域名”只能用于开发，不能作为上线验收。
-4. **先推后端并完成联调，再考虑发布小程序。** 主仓库推 `main` 会触发 EdgeOne 自动部署。由于本工作区没有线上数据库凭据，也没有 AppSecret，这一步当前未执行；需要在配置完后由所有者确认或授权再推。
+4. **后端已完成联调。** `d83f04c`、`e9b8a7a` 已推 `main`，EdgeOne 自动部署；小程序端真实 `wx.login`、昵称、评论读写和 AI 请求已通过工具实测。发布小程序仍由所有者决定。
 5. 线上首次发版还要按微信规则填写小程序名称、隐私保护指引等；本项目没做头像上传，只收集用户主动填写的昵称。实际审核要求以后台提示为准。
 
 本地开发若需要真实换取 code，可把上述变量写进已被忽略的 `.env.local`（模板 `.env.example` 已列变量名），然后由本地后端加载；不在仓库里保存真值。
@@ -77,7 +77,9 @@ Set-Location 'D:\FrontEnd\Program\Program2026'; pnpm test:api; pnpm typecheck
 | --- | --- | --- |
 | 微信 code 登录、JWT、昵称、评论的 mock 后端测试 | 通过 | `pnpm test:api`：9 项通过、0 失败（假服务；不等同于真微信） |
 | 后端类型检查 | 通过 | `pnpm typecheck` 退出码 0 |
-| 数据库迁移已应用到线上 | **未执行** | 本机没有线上数据库管理凭据；不要认为线上已有 `wechat_openid` |
-| EdgeOne 已配置微信环境变量、后端已部署 | **未部署** | 本轮未推 `main`；需先完成迁移和变量配置 |
-| 小程序真机微信登录、昵称、发评论、删评论、AI 流式 | **未验证** | 依赖真实 AppSecret、合法域名和真机；结果出来后再在此补日期与证据 |
-| 微信开发者工具编译/预览 | **待验证** | 本机工具的服务端口关闭，CUA 授权读取超时；需要所有者启用服务端口或手动导入构建目录 |
+| 数据库迁移已应用到线上 | **已生效** | 推送 `d83f04c`、`e9b8a7a` 后，线上 `POST /api/auth/wechat/login` 用无效 code 已返回 401（说明新路由已读取微信配置）；真登录已成功写入并复用用户 |
+| EdgeOne 已配置微信环境变量、后端已部署 | **已部署** | `origin/main` = `e9b8a7a`；线上真实 `wx.login` code 换取本站 token 成功，昵称 PUT 后 `GET /api/auth/me` 返回新昵称 |
+| 微信开发者工具真实登录、昵称、发评论、删评论 | **已验证（工具，不是真机）** | 开发者工具 2.02.2612010 实测：登录成功；25 字昵称被拦、合法昵称保存成功；真实发表后公开 API 可见，重进页面仍显示“我”；确认后真实 DELETE 成功，公开 API 回到仅有原来的 `Rongon:123`。确认弹窗展示已截图；自动化无法点原生弹窗，确认分支通过 mock `showModal` 返回 `confirm:true` 后走真实删除接口。 |
+| 小程序 AI 在线请求 | **工具已验证，分块流待真机** | 真实请求线上 `/api/ai/chat` 并展示完整回复；工具中没有确认逐字增量；单测覆盖 SSE 解码/兜底 |
+| 小程序真机、体验版、上传审核 | **未验证** | 未做真机预览；合法域名、隐私指引、体验版与正式发布仍需所有者在微信公众平台和手机侧确认 |
+| 微信开发者工具编译/预览 | **已验证** | 根目录 `project.config.json` 导入，`pnpm dev:mp-weixin` 编译成功；9 篇文章、1 个项目及 8 个页面在工具运行态已打开截图 |

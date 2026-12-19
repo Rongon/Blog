@@ -14,7 +14,7 @@
  */
 
 import express from 'express'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { getDb } from './lib/db.js'
 import { parseCookies, serializeCookie, clearCookie } from './lib/cookie.js'
 import { signToken, verifyToken } from './lib/jwt.js'
@@ -26,10 +26,38 @@ const HINT_COOKIE = 'p2026_signed_in'
 const STATE_COOKIE = 'p2026_oauth_state'
 const TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
 const STATE_TTL_SECONDS = 10 * 60
+const APP_REDIRECT = 'nognorapp://auth'
+const LOGIN_CODE_TTL_SECONDS = 5 * 60
 
 const app = express()
 app.disable('x-powered-by')
 app.use(express.json({ limit: '32kb' }))
+
+/*
+ * CORS：给 Flutter Web 本地预览（http://localhost:<port>）跨域调接口用。
+ * 生产站点同源，本来不需要 CORS；白名单只放站点自己 + localhost/127.0.0.1，
+ * 其他 Origin 不返回 CORS 头（浏览器按默认策略拒绝）。
+ */
+const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/
+
+function isAllowedOrigin(origin) {
+  const site = siteUrl()
+  if (site && origin === site) return true
+  return LOCAL_ORIGIN.test(origin)
+}
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin
+  if (typeof origin === 'string' && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin)
+    res.setHeader('Vary', 'Origin')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+    res.setHeader('Access-Control-Max-Age', '43200')
+  }
+  if (req.method === 'OPTIONS') return res.status(204).end()
+  next()
+})
 
 /* ---------------------------------------------------------------
  * 小工具
@@ -43,14 +71,36 @@ function isSecure() {
   return siteUrl().startsWith('https://')
 }
 
+/**
+ * 登录跳转白名单：不带参数 = 回站点首页；App 传 nognorapp://auth；也可以传站点自身地址。
+ * 其他值一律拒绝（防止被当成开放跳转，把 code/state 带到别人站上）。
+ */
+function normalizeRedirect(raw) {
+  const site = siteUrl()
+  if (raw === APP_REDIRECT) return APP_REDIRECT
+  const value = typeof raw === 'string' ? raw.trim() : ''
+  if (!value) return site ? `${site}/` : ''
+  if (site && (value === `${site}/` || value === site)) return `${site}/`
+  return ''
+}
+
+function sha256Hex(value) {
+  return createHash('sha256').update(value).digest('hex')
+}
+
 function fail(res, status, code, message) {
   return res.status(status).json({ error: { code, message } })
 }
 
-/** 从请求里读登录态（验 JWT，不查库）。没登录返回 null。 */
+/** 从请求里读登录态（验 JWT，不查库）。Web 用 cookie，App 用 Authorization: Bearer。没登录返回 null。 */
 function readSession(req) {
-  const cookies = parseCookies(req.headers.cookie)
-  const token = cookies[AUTH_COOKIE]
+  const header = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
+  let token = ''
+  if (/^Bearer\s+/i.test(header)) {
+    token = header.replace(/^Bearer\s+/i, '').trim()
+  } else {
+    token = parseCookies(req.headers.cookie)[AUTH_COOKIE] || ''
+  }
   if (!token) return null
   const payload = verifyToken(token, process.env.JWT_SECRET)
   if (!payload || typeof payload.sub !== 'string') return null
@@ -95,10 +145,13 @@ app.get('/auth/github/login', (req, res) => {
     return fail(res, 500, 'NOT_CONFIGURED', '登录服务还没配置好。')
   }
 
+  const target = normalizeRedirect(typeof req.query.redirect_uri === 'string' ? req.query.redirect_uri : '')
+  if (!target) return fail(res, 400, 'INVALID', '登录跳转地址不在允许范围内。')
+
   const state = randomBytes(24).toString('hex')
   const secure = isSecure()
   res.setHeader('Set-Cookie', [
-    serializeCookie(STATE_COOKIE, state, {
+    serializeCookie(STATE_COOKIE, JSON.stringify({ state, target }), {
       path: '/api/auth',
       maxAge: STATE_TTL_SECONDS,
       httpOnly: true,
@@ -121,9 +174,16 @@ app.get('/auth/github/callback', async (req, res) => {
   const code = typeof req.query.code === 'string' ? req.query.code : ''
   const state = typeof req.query.state === 'string' ? req.query.state : ''
   const cookies = parseCookies(req.headers.cookie)
-  const expected = cookies[STATE_COOKIE]
+  let savedState = null
+  try {
+    savedState = JSON.parse(cookies[STATE_COOKIE] || '')
+  } catch {
+    savedState = null
+  }
+  const expected = savedState && typeof savedState.state === 'string' ? savedState.state : ''
+  const target = savedState ? normalizeRedirect(savedState.target) : ''
 
-  if (!code || !state || !expected || state !== expected) {
+  if (!code || !state || !expected || state !== expected || !target) {
     return fail(res, 400, 'INVALID', '登录请求已失效，请重新点一次「登录」。')
   }
 
@@ -189,8 +249,27 @@ app.get('/auth/github/callback', async (req, res) => {
       }
     }
 
-    const token = signToken({ sub: row.id, login: row.login, name: row.name ?? '' }, process.env.JWT_SECRET, TOKEN_TTL_SECONDS)
     const secure = isSecure()
+
+    if (target === APP_REDIRECT) {
+      // App 登录：App 不读 cookie，改用 5 分钟有效的一次性登录码（只看 sha256，表泄露也拿不到原码）
+      const codeValue = randomBytes(32).toString('hex')
+      const inserted = await db
+        .from('login_codes')
+        .insert({
+          code_hash: sha256Hex(codeValue),
+          user_id: row.id,
+          expires_at: new Date(Date.now() + LOGIN_CODE_TTL_SECONDS * 1000).toISOString(),
+        })
+        .select('code_hash')
+        .single()
+      if (inserted.error) throw inserted.error
+
+      res.setHeader('Set-Cookie', [clearCookie(STATE_COOKIE, { path: '/api/auth', secure })])
+      return res.redirect(302, `${APP_REDIRECT}?code=${codeValue}`)
+    }
+
+    const token = signToken({ sub: row.id, login: row.login, name: row.name ?? '' }, process.env.JWT_SECRET, TOKEN_TTL_SECONDS)
     res.setHeader('Set-Cookie', [
       serializeCookie(AUTH_COOKIE, token, {
         path: '/',
@@ -215,6 +294,53 @@ app.get('/auth/github/callback', async (req, res) => {
   } catch (err) {
     console.error('[auth/github/callback]', err)
     return fail(res, 502, 'UNKNOWN', 'GitHub 登录没能完成，请再试一次。')
+  }
+})
+
+/**
+ * App 用一次性登录码换 Bearer token（7 天）。
+ * 码只能用一次：update 的 where 里带 used_at is null 和 expires_at > now，原子「取走」。
+ */
+app.post('/auth/token', async (req, res) => {
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : ''
+  if (!/^[0-9a-f]{64}$/.test(code)) return fail(res, 400, 'INVALID', '登录码不对，请重新登录。')
+
+  try {
+    const db = getDb()
+    const nowIso = new Date().toISOString()
+    const claimed = await db
+      .from('login_codes')
+      .update({ used_at: nowIso })
+      .eq('code_hash', sha256Hex(code))
+      .is('used_at', null)
+      .gt('expires_at', nowIso)
+      .select('user_id')
+      .single()
+    if (claimed.error) {
+      if (claimed.error.code === 'PGRST116') {
+        return fail(res, 400, 'INVALID', '登录码已失效，请重新登录。')
+      }
+      throw claimed.error
+    }
+    if (!claimed.data) return fail(res, 400, 'INVALID', '登录码已失效，请重新登录。')
+
+    const found = await db
+      .from('users')
+      .select('id, github_id, login, name, avatar_url')
+      .eq('id', claimed.data.user_id)
+      .maybeSingle()
+    if (found.error) throw found.error
+    if (!found.data) return fail(res, 400, 'INVALID', '登录码已失效，请重新登录。')
+
+    const token = signToken(
+      { sub: found.data.id, login: found.data.login, name: found.data.name ?? '' },
+      process.env.JWT_SECRET,
+      TOKEN_TTL_SECONDS,
+    )
+    return res.status(200).json({ token, user: shapeUser(found.data) })
+  } catch (err) {
+    console.error('[auth/token]', err)
+    return fail(res, 500, 'UNKNOWN', '登录没能完成，请再试一次。')
   }
 })
 

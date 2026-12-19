@@ -79,3 +79,21 @@ create trigger comments_rate_limit_before_insert
   before insert on public.comments
   for each row
   execute function public.comments_rate_limit();
+
+
+-- -----------------------------------------------------------------------------
+-- 4. App 一次性登录码
+--    App 的登录流程：系统浏览器完成 GitHub OAuth → 回调发一张 5 分钟有效的一次性 code
+--    → App 用 POST /api/auth/token 换 7 天 Bearer token。
+--    表里只存 sha256(code)，不存原文；用过的码留 used_at，不能再用。
+-- -----------------------------------------------------------------------------
+create table if not exists public.login_codes (
+  code_hash   text primary key,
+  user_id     uuid not null references public.users (id) on delete cascade,
+  created_at  timestamptz not null default now(),
+  expires_at  timestamptz not null,
+  used_at     timestamptz
+);
+
+create index if not exists login_codes_expires_at_idx
+  on public.login_codes (expires_at);

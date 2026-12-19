@@ -2,8 +2,9 @@
 
 一个前端的技术博客，同时是一轮**性能优化的完整记录**：同一份源码、同一批内容，用两个 build mode 各构建一次，部署成一个站点的两个入口。谁都能打开、能自己跑分、能对着代码看每一项改了什么。
 
-- 优化后：https://rongon.github.io/Blog/
-- 优化前：https://rongon.github.io/Blog/naive/
+- 优化后：https://www.nognor.com/
+- 优化前：https://www.nognor.com/naive/
+- 旧地址 https://rongon.github.io/Blog/ 只保留一个跳转页：落到新站对应路径（含 /naive/）。
 
 两个版本共用右上角的一个「优化后 | 优化前」开关，同一个标签页跳转。**除了性能，页面文字、结构、样式完全一致** —— 这是这个项目的核心约束，不是巧合：`scripts/check-parity.mjs` 每次部署前会逐页比对两版的静态文字与结构，不一致就让 CI 失败。
 
@@ -32,7 +33,8 @@
 
 ## 技术栈
 
-Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按需引入）· SCSS · markdown-it · Shiki · Supabase · sharp
+Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按需引入）· SCSS · markdown-it · Shiki · sharp
+后端：EdgeOne Node Functions（Express）· Supabase 托管 PostgreSQL（只当数据库，经 @supabase/postgrest-js 走 Data API）
 
 ## 功能
 
@@ -65,35 +67,28 @@ Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按�
 
 ```bash
 pnpm install
-pnpm dev          # http://localhost:5173
-pnpm build        # vue-tsc --noEmit + vite build
+pnpm dev          # http://localhost:5173（/api/* 代理到 127.0.0.1:8787）
+pnpm dev:api      # 本地后端：scripts/dev-api.mjs，监听 8787
+pnpm build        # vue-tsc --noEmit + 构建快版/慢版并合并 dist
+pnpm build:only   # 跳过类型检查，只构建两版
 pnpm preview      # 预览构建产物
 pnpm typecheck    # 只做类型检查
 ```
 
-需要 Node 22+、pnpm 11+。
+需要 Node 22+、pnpm 11+（本地构建；线上 EdgeOne 函数运行时是 Node 20）。
 
-`.env` 里是两个 Supabase 配置项。**它们是公开的**：`anon`（publishable）key 按设计就会进前端 bundle，安全性由数据库 RLS 策略保证，不是靠藏 key。
+后端环境变量写在本机 `.env.local`（已被 `.gitignore` 忽略，模板见 `.env.example`）：`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`JWT_SECRET`、`SITE_URL`、`SUPABASE_URL`、`SUPABASE_SECRET_KEY`。它们只放服务端环境变量，**不要**加 `VITE_` 前缀；线上的同名变量配在 EdgeOne 控制台。
 
 ### 构建两个版本
 
-```bash
-# 优化后（GitHub Pages 路径）
-pnpm build --mode ghpages
-
-# 优化前：同一份源码，用 naive 模式把十项优化逐个关掉
-pnpm exec vite build --mode naive
-node scripts/copy-naive-images.mjs         # 把原始 JPG 放进 dist-naive/images
-# dist-naive 的产物整体放进 dist/naive/，并复制一份 404.html
-```
+`pnpm build`（或 `pnpm build:only`）会依次执行：`vite build`（快版，`base: '/'`）→ `vite build --mode naive`（慢版，`base: '/naive/'`）→ `copy-naive-images.mjs` → `merge-naive.mjs`（把慢版产物合进 `dist/naive/`）。产物在 `dist/`。
 
 `vite.config.ts` 里只有一个 `naive` 分支，负责把优化一个个关掉：路由改静态导入、Element Plus 改整包、启动时同步初始化登录、图片组件换成裸 `<img>`、走另一个 HTML 入口（去掉预加载）。**没有第二套代码库**，两版共享同一份 `src/`。
 
 ### 一致性检查
 
 ```bash
-pnpm build --mode ghpages && pnpm exec vite build --mode naive
-# 组装好 dist/naive/ 之后：
+pnpm build:only        # 两版都构建并合进 dist/
 pnpm check:parity      # 22 条「路由 × 视口」逐页比对 + 移动端交互冒烟
 ```
 
@@ -107,10 +102,10 @@ src/
   composables/  usePostQuery（URL 作为筛选状态）、useTheme
   data/         文章/项目元数据、图片清单（构建期生成）、违禁词
   layouts/      顶栏 + 移动端菜单
-  lib/          asset()（拼 BASE_URL）、Supabase 客户端、路由预取、登录态存储
+  lib/          asset()（拼 BASE_URL）、authStorage（登录态存储）、prefetchRoutes（路由预取）
   plugins/      element.ts（按需引入）、element.naive.ts（整包）
   router/       index.ts、index.naive.ts（优化前：全静态导入）
-  services/     文章与评论接口
+  services/     文章与评论接口（评论走同源 /api）
   stores/       Pinia（登录态、评论）
   styles/       设计变量、全局样式、断点
   views/        页面
@@ -120,21 +115,18 @@ content/posts/  文章源文件（Markdown + frontmatter）
 plugins/        markdown.ts：构建期把 Markdown 编译成 HTML
 raw-images/     原始 JPG（不进构建，只作为转 WebP 与「优化前」的输入）
 public/         进构建的静态资源（webp、字体、图标）
-scripts/        optimize-images / rewrite-image-refs / copy-naive-images / check-parity / build-charts
-supabase/       数据库 schema（表、RLS 策略、限流触发器）
+scripts/        优化图片 / 一致性检查 / 双版本合并 / dev-api / 图表 / 跳转页
+cloud-functions/  EdgeOne Node Functions（Express）：api/[[default]].js + lib/
+db/schema.sql    数据库 schema（users / comments / login_codes、限流触发器、service_role GRANT）
+supabase/        旧版「前端直连 Supabase」的 schema（历史归档，不再使用）
 perf/           Lighthouse 原始报告（含历史 step 报告与最终 final 报告）
 ```
 
 ## 部署
 
-推送到 `main` 就自动部署到 GitHub Pages（`.github/workflows/deploy.yml`）。一次运行里做四件事：
-
-1. 用 `ghpages` 模式构建优化后版本 → 站点根路径
-2. 用 `naive` 模式构建优化前版本 → 拷进 `dist/naive/`，并把原始 JPG 一起放进去
-3. 跑 `pnpm check:parity`：两版不一致就让这次部署失败
-4. 上传产物
-
-另外 `.github/workflows/keepalive.yml` 每周一、周四给 Supabase 打一次请求 —— 免费项目连续 7 天没有活动会被暂停，暂停后评论区会失效且不会自愈。
+- **线上站点**：EdgeOne Makers，推送 `main` 自动构建（`pnpm build:only`，输出 `dist`）并部署到 https://www.nognor.com/ ，`cloud-functions/` 里的 Node 函数与静态产物一并上线（`/api/*` → `cloud-functions/api/[[default]].js`）。
+- **旧地址**：`.github/workflows/deploy.yml` 只往 GitHub Pages 发一个跳转页（脚本把 `/Blog/*` 映射到新站对应路径）；同一个 workflow 的 verify job 会构建两版并跑 `pnpm check:parity`，不一致就让 CI 失败。
+- **保活**：`.github/workflows/keepalive.yml` 每天（北京时间 11:17）请求一次 `https://www.nognor.com/api/comments?post=types-saved-me-four-times`，让 Supabase 免费项目保持活跃（连续 7 天没有活动会被暂停）。
 
 ## 为什么值得看
 

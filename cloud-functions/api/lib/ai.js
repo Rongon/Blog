@@ -3,7 +3,8 @@
  *
  * 【这个文件负责什么】
  *   1. 校验前端发来的 messages —— 防线在服务端（L1）
- *   2. 按 IP 计数的内存限流 —— 只是「劝退」，不是安全边界（L2）
+ *   2. 按 IP 计数的限流（L2）：EdgeOne Blob 存储 + 强一致读写；
+ *      本地开发（Makers 之外没有 Blob 凭证）会退化成进程内 Map
  *   3. 组装发给上游的请求参数（模型名 / system 提示 / max_tokens 都在这里定死）
  *
  * 路由（[[default]].js 里的 POST /ai/chat）负责串联它们、并把上游流透传回浏览器。
@@ -14,6 +15,9 @@
  * 同理 model / max_tokens / temperature 都由服务端写死，请求体里传什么都不看。
  */
 
+import { createHash } from 'node:crypto'
+import { getStore } from '@edgeone/pages-blob'
+
 export const AI_MAX_MESSAGES = 10
 export const AI_MAX_MESSAGE_LENGTH = 2000
 export const AI_MAX_TOTAL_LENGTH = 8000
@@ -22,14 +26,13 @@ export const AI_MAX_TOKENS = 800
 export const AI_TIMEOUT_MS = 30_000
 export const AI_SYSTEM_PROMPT = '你是一个乐于助人的 AI 助手，用中文简洁回答。'
 
-/* ---------- L2：同 IP 内存限流（每分钟 10 次 / 每 24 小时 200 次） ---------- */
+/* ---------- L2：同 IP 限流（每分钟 10 次 / 每 24 小时 200 次） ---------- */
 
 const RATE_WINDOW_MS = 60_000
 const RATE_MAX_PER_MINUTE = 10
 const RATE_MAX_PER_DAY = 200
 const DAY_MS = 24 * 60 * 60 * 1000
-/** ip -> 该 IP 最近的请求时间戳（升序） */
-const buckets = new Map()
+const RATE_STORE_NAME = 'ai-rate-limit'
 
 export function clientIp(req) {
   const forwarded = req.headers['x-forwarded-for']
@@ -40,35 +43,68 @@ export function clientIp(req) {
 }
 
 /**
- * 记一次请求并通过返回 true；超限返回 false。
- * 注意：这是函数实例内存里的 Map，多实例/重启会各自清零 —— 对 demo 来说
- * 「挡住脚本连续刷」就够了，不是严格的分布式限流（文档里也写明了这个局限）。
+ * 判「这个 IP 这一轮还能不能问」：true = 放行（并记一次），false = 超限。
+ *
+ * EdgeOne Cloud Functions 是请求级的（每次请求新实例，请求之间不保留内存），
+ * 所以线上用 Blob 存储放计数桶，并用强一致读（consistency: "strong"）——
+ * 否则读到的是秒级前的缓存，限流形同虚设。
+ * 桶按 IP 的 sha256 命名；内容是最近 24 小时的请求时间戳数组。
  */
-export function checkAiRateLimit(ip) {
-  const now = Date.now()
+function pruneStamps(stamps, now) {
   const dayAgo = now - DAY_MS
-  let stamps = buckets.get(ip)
-  if (!stamps) {
-    stamps = []
-    buckets.set(ip, stamps)
-  }
+  return stamps.filter((t) => typeof t === 'number' && t > dayAgo)
+}
 
-  // 丢掉 24 小时以前的记录
-  let cut = 0
-  while (cut < stamps.length && stamps[cut] < dayAgo) cut++
-  if (cut > 0) stamps.splice(0, cut)
-
+function nextStamps(stamps, now) {
   const lastMinute = stamps.filter((t) => t > now - RATE_WINDOW_MS).length
-  if (lastMinute >= RATE_MAX_PER_MINUTE || stamps.length >= RATE_MAX_PER_DAY) return false
+  if (lastMinute >= RATE_MAX_PER_MINUTE || stamps.length >= RATE_MAX_PER_DAY) return null
+  return [...stamps, now]
+}
 
-  stamps.push(now)
+async function checkBlobRateLimit(ip) {
+  const store = getStore({ name: RATE_STORE_NAME, consistency: 'strong' })
+  const key = `ip-${createHash('sha256').update(String(ip)).digest('hex')}.json`
+  const now = Date.now()
+  const raw = await store.get(key, { type: 'json' })
+  const stamps = pruneStamps(Array.isArray(raw?.stamps) ? raw.stamps : [], now)
+  const next = nextStamps(stamps, now)
+  if (!next) return false
+  await store.setJSON(key, { stamps: next })
+  return true
+}
 
-  // Map 别无限长：demo 级别，超过 5000 个 IP 时删掉最早加入的那个
-  if (buckets.size > 5000) {
-    const oldest = buckets.keys().next().value
-    if (oldest !== undefined) buckets.delete(oldest)
+/** 进程内兜底：Makers 之外（本地 dev-api）没有 Blob 凭证，用它 */
+const memoryBuckets = new Map()
+
+function checkMemoryRateLimit(ip) {
+  const now = Date.now()
+  const stamps = pruneStamps(memoryBuckets.get(ip) || [], now)
+  const next = nextStamps(stamps, now)
+  if (!next) return false
+  memoryBuckets.set(ip, next)
+
+  // 内存兜底别无限长：超过 5000 个 IP 时删掉最早加入的
+  if (memoryBuckets.size > 5000) {
+    const oldest = memoryBuckets.keys().next().value
+    if (oldest !== undefined) memoryBuckets.delete(oldest)
   }
   return true
+}
+
+let blobWarned = false
+
+export async function checkAiRateLimit(ip) {
+  try {
+    return await checkBlobRateLimit(ip)
+  } catch (err) {
+    // 本地 dev-api 没有 Blob 凭证会走到这里；线上 Blob 故障时也一样兜底，
+    // 不让聊天因为限流存储挂了彻底不可用（L1 仍在起作用）。
+    if (!blobWarned) {
+      blobWarned = true
+      console.warn('[ai/rate-limit] blob unavailable, fallback to memory:', err?.message || err)
+    }
+    return checkMemoryRateLimit(ip)
+  }
 }
 
 /* ---------- L1：请求体校验 ---------- */

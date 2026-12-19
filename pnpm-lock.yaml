@@ -11,6 +11,9 @@ importers:
       '@edgeone/makers-pg':
         specifier: ^0.0.2
         version: 0.0.2
+      '@edgeone/pages-blob':
+        specifier: ^0.0.21
+        version: 0.0.21
       '@supabase/postgrest-js':
         specifier: ^2.120.1
         version: 2.120.1
@@ -109,6 +112,10 @@ packages:
 
   '@edgeone/makers-pg@0.0.2':
     resolution: {integrity: sha512-TSzCPrzMKwI83BPnZB9f1XyaTOEi9RitpCQZMCc4LPRQFT8ZzW0J4i/RSnGboFu7QCDo7z/LqVT+NUCL/LDfng==}
+    engines: {node: '>=18.0.0'}
+
+  '@edgeone/pages-blob@0.0.21':
+    resolution: {integrity: sha512-ZmeIMr0C7xk6I2WoVEEJp3UVsk+8ZBsP8AnhxEsdrGGTrBnuZVM0A4xFVE+o1Z1uIsx8gO98u9zyw8FH/lcYEw==}
     engines: {node: '>=18.0.0'}
 
   '@element-plus/icons-vue@2.3.2':
@@ -1562,6 +1569,8 @@ snapshots:
   '@ctrl/tinycolor@4.2.1': {}
 
   '@edgeone/makers-pg@0.0.2': {}
+
+  '@edgeone/pages-blob@0.0.21': {}
 
   '@element-plus/icons-vue@2.3.2(vue@3.5.43(typescript@5.9.2))':
     dependencies:

@@ -531,7 +531,7 @@ app.delete('/comments/:id', async (req, res) => {
  * ------------------------------------------------------------- */
 
 app.post('/ai/chat', async (req, res) => {
-  if (!checkAiRateLimit(clientIp(req))) {
+  if (!(await checkAiRateLimit(clientIp(req)))) {
     return fail(res, 429, 'RATE_LIMITED', '问得有点快，歇一会儿再问吧。')
   }
 

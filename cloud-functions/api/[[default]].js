@@ -4,7 +4,7 @@
  * 【它是什么】
  * 只做一件事：把原来放在 Supabase 里的「登录 + 评论」搬到自己写的接口里，
  * 数据存进 PostgreSQL —— 现在用的是 Supabase 托管的 PostgreSQL（通过
- * @supabase/supabase-js 的 HTTPS Data API 访问），但只把 Supabase 当数据库用：
+ * @supabase/postgrest-js 的 HTTPS Data API 访问），但只把 Supabase 当数据库用：
  * 不用 Supabase Auth，也不依赖 RLS 策略。
  *
  * 【路由前缀】这个文件所在的目录名是 api，EdgeOne 框架模式会把 /api 前缀剥掉，

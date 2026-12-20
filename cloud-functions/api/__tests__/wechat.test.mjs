@@ -638,3 +638,26 @@ test('外站头像（GitHub）原样保留，不当作站内 Blob 删除或改�
   assert.equal(posted.status, 201)
   assert.equal(posted.json.comment.authorAvatarUrl, avatar)
 })
+
+test('移除头像：需登录，清空库字段并删除站内 Blob，可重复调用', async () => {
+  let res = await call('/auth/me/avatar', { method: 'DELETE' })
+  assert.equal(res.status, 401)
+
+  const account = await login('o-avatar-remove')
+  const uploaded = await uploadAvatar(account.token, PNG_BYTES, { filename: 'remove.png', contentType: 'image/png' })
+  assert.equal(uploaded.status, 200)
+  const rawPath = new URL(uploaded.json.user.avatarUrl).pathname.replace(/^\/api/, '')
+  assert.equal(avatarBlobs.size, 1)
+
+  res = await call('/auth/me/avatar', { method: 'DELETE', token: uploaded.json.token })
+  assert.equal(res.status, 200)
+  assert.equal(res.json.user.avatarUrl, null)
+  assert.equal(mockDb.users[0].avatar_url, null)
+  assert.equal(avatarBlobs.size, 0)
+  const gone = await realFetch(`${baseUrl}${rawPath}`)
+  assert.equal(gone.status, 404)
+
+  res = await call('/auth/me/avatar', { method: 'DELETE', token: uploaded.json.token })
+  assert.equal(res.status, 200)
+  assert.equal(res.json.user.avatarUrl, null)
+})

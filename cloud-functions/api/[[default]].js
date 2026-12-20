@@ -607,6 +607,38 @@ app.post('/auth/me/avatar', receiveAvatar, async (req, res) => {
 })
 
 /** 公开读取头像：严格文件名白名单，防止路径穿越；内容类型由扩展名决定并禁嗅探。 */
+/** 恢复默认头像：清当前用户自己的 avatar_url；站内上传的 Blob 同步清理。 */
+app.delete('/auth/me/avatar', async (req, res) => {
+  const session = readSession(req)
+  if (!session) return fail(res, 401, 'UNAUTHORIZED', '还没登录。')
+
+  try {
+    const db = getDb()
+    const previous = await db
+      .from('users')
+      .select('avatar_url')
+      .eq('id', session.sub)
+      .maybeSingle()
+    if (previous.error) throw previous.error
+    if (!previous.data) return fail(res, 401, 'UNAUTHORIZED', '登录状态已失效，请重新登录。')
+
+    const previousKey = avatarStoreKey(previous.data.avatar_url)
+    const updated = await db
+      .from('users')
+      .update({ avatar_url: null })
+      .eq('id', session.sub)
+      .select(USER_COLS)
+      .maybeSingle()
+    if (updated.error) throw updated.error
+    if (!updated.data) return fail(res, 401, 'UNAUTHORIZED', '登录状态已失效，请重新登录。')
+    if (previousKey) await removeAvatar(previousKey)
+    return res.status(200).json({ user: shapeUser(updated.data) })
+  } catch (err) {
+    console.error('[auth/me/avatar delete]', err?.code || err?.message || 'UNKNOWN')
+    return fail(res, 500, 'UNKNOWN', '头像没能移除，稍后重试。')
+  }
+})
+
 app.get('/avatars/:file', async (req, res) => {
   const file = req.params.file
   if (!isAvatarFileName(file)) return fail(res, 404, 'NOT_FOUND', '头像不存在。')

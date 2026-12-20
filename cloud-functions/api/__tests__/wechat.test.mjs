@@ -562,7 +562,7 @@ test('头像上传：存 Blob，库里存相对地址，接口返回绝对 URL�
   const raw = await realFetch(`${baseUrl}${path.replace(/^\/api/, '')}`)
   assert.equal(raw.status, 200)
   assert.equal(raw.headers.get('content-type'), 'image/png')
-  assert.match(raw.headers.get('cache-control'), /immutable/)
+  assert.match(raw.headers.get('cache-control'), /no-store/)
   assert.equal(raw.headers.get('x-content-type-options'), 'nosniff')
   assert.deepEqual(Buffer.from(await raw.arrayBuffer()), PNG_BYTES)
 

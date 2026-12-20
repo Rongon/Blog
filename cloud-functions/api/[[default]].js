@@ -648,7 +648,8 @@ app.get('/avatars/:file', async (req, res) => {
     const data = await readAvatar(file)
     if (!data || !data.byteLength) return fail(res, 404, 'NOT_FOUND', '头像不存在。')
     res.setHeader('Content-Type', contentType)
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
+    // 头像是可替换、可移除的个人资料：不能让 CDN 把旧文件缓存成“永久”。
+    res.setHeader('Cache-Control', 'no-store, max-age=0')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     return res.status(200).send(Buffer.from(data))
   } catch (err) {

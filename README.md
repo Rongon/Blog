@@ -45,7 +45,7 @@ Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按�
 - **主题**：报纸/出版风的浅色与深色，跟随系统偏好并记住手动选择；`index.html` 里有一段同步脚本，在样式之前就把主题定好，避免刷新时白闪
 - **响应式**：四档断点（≤1199 / ≤899 / ≤599），图片走 `srcset` + `sizes` 按视口选档，窄屏用右上角三条杠菜单
 - **AI 聊天**：全站右下角悬浮按钮，流式输出 + Markdown/代码高亮（懒加载，不进首页）；多轮上下文只放前端内存；L1 请求校验 + L2 同 IP 限流（EdgeOne Blob 强一致）；Flutter Android 端同日接入同一接口——细节见 `docs/ai-chat.md`
-- **微信小程序**：同级目录 `blog-miniprogram`（uni-app + Vue 3 + TypeScript + Vite），复用文章、评论和 AI 接口；微信用户自填昵称，不做头像上传——接入步骤、数据库迁移与当前验证状态见 `docs/wechat-miniprogram.md`
+- **微信小程序**：同级目录 `blog-miniprogram`（uni-app + Vue 3 + TypeScript + Vite），复用文章、评论、AI 与登录接口；采用 React Native 端的卡片式界面，用户通过微信官方 `chooseAvatar` 与 `input type="nickname"` 选择头像、填写昵称——接入步骤、隐私与当前验证状态见 `docs/wechat-miniprogram.md`
 
 ## 十项优化（每一步一个 tag）
 

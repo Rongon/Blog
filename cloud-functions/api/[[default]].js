@@ -16,12 +16,24 @@
  */
 
 import express from 'express'
+import multer from 'multer'
 import { createHash, randomBytes } from 'node:crypto'
 import { getDb } from './lib/db.js'
 import { parseCookies, serializeCookie, clearCookie } from './lib/cookie.js'
 import { signToken, verifyToken } from './lib/jwt.js'
 import { buildAuthorizeUrl, exchangeCode, fetchGithubUser } from './lib/github.js'
 import { exchangeWechatCode, validateWechatCode } from './lib/wechat.js'
+import {
+  AVATAR_MAX_BYTES,
+  avatarContentType,
+  avatarStoreKey,
+  detectAvatarImage,
+  isAvatarFileName,
+  publicAvatarUrl,
+  readAvatar,
+  removeAvatar,
+  saveAvatar,
+} from './lib/avatars.js'
 import {
   checkBannedWords,
   isUuid,
@@ -55,6 +67,11 @@ const USER_COLS = 'id, github_id, login, name, avatar_url, wechat_openid'
 const app = express()
 app.disable('x-powered-by')
 app.use(express.json({ limit: '32kb' }))
+// 头像走 multipart，只在这条路由上解析到内存，不动其它接口的 JSON 限制。
+const avatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: AVATAR_MAX_BYTES, files: 1, fields: 4 },
+})
 
 /*
  * CORS：给 Flutter Web 本地预览（http://localhost:<port>）跨域调接口用。
@@ -142,7 +159,7 @@ function shapeUser(row) {
     id: row.id,
     login: row.login,
     name: row.name ?? null,
-    avatarUrl: row.avatar_url ?? null,
+    avatarUrl: publicAvatarUrl(row.avatar_url, siteUrl()),
   }
 }
 
@@ -152,6 +169,7 @@ function shapeComment(row, user) {
     postSlug: row.post_slug,
     authorId: row.user_id,
     authorName: user ? displayName(user) : '匿名',
+    authorAvatarUrl: user ? publicAvatarUrl(user.avatar_url, siteUrl()) : null,
     body: row.content,
     createdAt: row.created_at,
     clientId: row.client_id ?? '',
@@ -470,7 +488,7 @@ app.get('/auth/me', async (req, res) => {
 })
 
 /**
- * 用户自填昵称（微信小程序没有可靠昵称，不做头像）。只改当前登录用户自己的 name。
+ * 用户通过微信官方资料填写组件提交的昵称。只改当前登录用户自己的 name。
  * 评论列表与发表评论都会重新查 users 当前姓名，所以这里同时也发一张带新 name 的 token，
  * 客户端替换旧 token 后，不必等 7 天过期才看到新昵称。
  */
@@ -508,6 +526,105 @@ async function updateMyNickname(req, res) {
 app.patch('/auth/me', updateMyNickname)
 app.put('/auth/me', updateMyNickname)
 
+/** 只放行单张最多 2MB 的 multipart 字段 avatar；错误统一成前端能读的 JSON。 */
+function receiveAvatar(req, res, next) {
+  if (!readSession(req)) return fail(res, 401, 'UNAUTHORIZED', '还没登录。')
+  avatarUpload.single('avatar')(req, res, (err) => {
+    if (!err) return next()
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return fail(res, 413, 'AVATAR_TOO_LARGE', '头像不能超过 2 MB。')
+    }
+    return fail(res, 400, 'INVALID_UPLOAD', '头像上传格式不对，请重新选择图片。')
+  })
+}
+
+/**
+ * 当前用户上传头像（小程序 chooseAvatar 后的临时文件由客户端以 multipart 字段 avatar 提交）。
+ * 字节存 Pages Blob，users.avatar_url 只存相对地址；评论和用户接口输出绝对 URL。
+ */
+app.post('/auth/me/avatar', receiveAvatar, async (req, res) => {
+  const session = readSession(req)
+  if (!session) return fail(res, 401, 'UNAUTHORIZED', '还没登录。')
+  if (!req.file || !Buffer.isBuffer(req.file.buffer)) {
+    return fail(res, 400, 'INVALID_UPLOAD', '请选择一张头像图片。')
+  }
+  const ext = detectAvatarImage(req.file.buffer)
+  if (!ext) return fail(res, 415, 'UNSUPPORTED_AVATAR', '仅支持 JPG、PNG 或 WebP 图片。')
+
+  let saved
+  try {
+    saved = await saveAvatar(req.file.buffer, ext)
+  } catch (err) {
+    console.error('[auth/me/avatar] store', err?.code || err?.message || 'UNKNOWN')
+    return fail(res, 503, 'STORAGE_UNAVAILABLE', '头像存储暂时不可用，请稍后再试。')
+  }
+
+  let updated
+  let previousKey = ''
+  try {
+    const db = getDb()
+    const previous = await db
+      .from('users')
+      .select('avatar_url')
+      .eq('id', session.sub)
+      .maybeSingle()
+    if (previous.error) throw previous.error
+    if (!previous.data) {
+      await removeAvatar(saved.key)
+      return fail(res, 401, 'UNAUTHORIZED', '登录状态已失效，请重新登录。')
+    }
+    previousKey = avatarStoreKey(previous.data.avatar_url)
+    const result = await db
+      .from('users')
+      .update({ avatar_url: saved.path })
+      .eq('id', session.sub)
+      .select(USER_COLS)
+      .maybeSingle()
+    if (result.error) throw result.error
+    if (!result.data) {
+      await removeAvatar(saved.key)
+      return fail(res, 401, 'UNAUTHORIZED', '登录状态已失效，请重新登录。')
+    }
+    updated = result.data
+  } catch (err) {
+    console.error('[auth/me/avatar] db', err?.code || err?.message || 'UNKNOWN')
+    await removeAvatar(saved.key)
+    return fail(res, 500, 'UNKNOWN', '头像没能保存，稍后重试。')
+  }
+
+  if (previousKey && previousKey !== saved.key) await removeAvatar(previousKey)
+  try {
+    const token = signToken(
+      { sub: updated.id, login: updated.login, name: updated.name ?? '' },
+      process.env.JWT_SECRET,
+      TOKEN_TTL_SECONDS,
+    )
+    return res.json({ token, user: shapeUser(updated) })
+  } catch (err) {
+    console.error('[auth/me/avatar] token', err?.message || 'UNKNOWN')
+    return fail(res, 500, 'UNKNOWN', '头像已保存，请重新进入页面刷新资料。')
+  }
+})
+
+/** 公开读取头像：严格文件名白名单，防止路径穿越；内容类型由扩展名决定并禁嗅探。 */
+app.get('/avatars/:file', async (req, res) => {
+  const file = req.params.file
+  if (!isAvatarFileName(file)) return fail(res, 404, 'NOT_FOUND', '头像不存在。')
+  const contentType = avatarContentType(file)
+  if (!contentType) return fail(res, 404, 'NOT_FOUND', '头像不存在。')
+  try {
+    const data = await readAvatar(file)
+    if (!data || !data.byteLength) return fail(res, 404, 'NOT_FOUND', '头像不存在。')
+    res.setHeader('Content-Type', contentType)
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    return res.status(200).send(Buffer.from(data))
+  } catch (err) {
+    console.error('[avatars GET]', err?.code || err?.message || 'UNKNOWN')
+    return fail(res, 503, 'STORAGE_UNAVAILABLE', '头像暂时加载不了，请稍后再试。')
+  }
+})
+
 app.post('/auth/logout', (req, res) => {
   const secure = isSecure()
   res.setHeader('Set-Cookie', [
@@ -538,7 +655,7 @@ app.get('/comments', async (req, res) => {
     const userIds = [...new Set((rows.data ?? []).map((r) => r.user_id))]
     const usersById = new Map()
     if (userIds.length > 0) {
-      const users = await db.from('users').select('id, login, name').in('id', userIds)
+      const users = await db.from('users').select('id, login, name, avatar_url').in('id', userIds)
       if (users.error) throw users.error
       for (const u of users.data ?? []) usersById.set(u.id, u)
     }
@@ -577,7 +694,7 @@ app.post('/comments', async (req, res) => {
   try {
     const found = await db
       .from('users')
-      .select('id, login, name, wechat_openid')
+      .select('id, login, name, avatar_url, wechat_openid')
       .eq('id', session.sub)
       .maybeSingle()
     if (found.error) throw found.error

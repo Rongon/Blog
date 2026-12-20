@@ -14,6 +14,8 @@ let mockDb
 let nextId = 1
 let wechatReply
 let wechatCalls
+let avatarBlobs
+let avatarStoreFail
 let appServer
 let fakeSupabase
 let baseUrl
@@ -190,6 +192,22 @@ before(async () => {
     return realFetch(input, init)
   }
 
+  const { setAvatarStoreForTests } = await import('../lib/avatars.js')
+  avatarBlobs = new Map()
+  setAvatarStoreForTests({
+    async set(key, value) {
+      if (avatarStoreFail) throw new Error('simulated blob outage')
+      avatarBlobs.set(key, Buffer.from(value))
+    },
+    async get(key) {
+      if (avatarStoreFail) throw new Error('simulated blob outage')
+      const value = avatarBlobs.get(key)
+      if (!value) return null
+      return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
+    },
+    async delete(key) { avatarBlobs.delete(key) },
+  })
+
   app = (await import('../[[default]].js')).default
   appServer = http.createServer(app)
   await listen(appServer)
@@ -209,6 +227,8 @@ beforeEach(() => {
   nextId = 1
   wechatCalls.length = 0
   wechatReply = { openid: 'o-test-user-1', session_key: 'must-not-leak-or-store' }
+  avatarBlobs.clear()
+  avatarStoreFail = false
 })
 
 async function call(path, { method = 'GET', body, token, headers = {} } = {}) {
@@ -231,6 +251,27 @@ async function login(openid = 'o-test-user-1') {
   assert.equal(res.status, 200)
   return res.json
 }
+
+async function uploadAvatar(token, bytes, {
+  field = 'avatar',
+  filename = 'avatar.png',
+  contentType = 'image/png',
+} = {}) {
+  const form = new FormData()
+  if (field) form.append(field, new Blob([bytes], { type: contentType }), filename)
+  const res = await realFetch(`${baseUrl}/auth/me/avatar`, {
+    method: 'POST',
+    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: form,
+  })
+  const text = await res.text()
+  return { status: res.status, headers: res.headers, json: text ? JSON.parse(text) : null, text }
+}
+
+const PNG_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+)
 
 test('微信登录：code 换 openid，新用户入库，只回 token 和公开资料', async () => {
   const res = await call('/auth/wechat/login', { method: 'POST', body: { code: 'wx-one-time-code' } })
@@ -459,4 +500,141 @@ test('60 秒内发第二条不同评论由数据库触发器拦截，映射为 4
   assert.equal(res.status, 429)
   assert.equal(res.json.error.code, 'RATE_LIMITED')
   assert.equal(mockDb.comments.length, 1)
+})
+
+test('头像上传：必须登录、字段名固定、只认真实图片内容且限制 2MB', async () => {
+  let res = await uploadAvatar('', PNG_BYTES)
+  assert.equal(res.status, 401)
+
+  const account = await login('o-avatar-guard')
+  res = await uploadAvatar(account.token, PNG_BYTES, { field: 'file' })
+  assert.equal(res.status, 400)
+  assert.equal(res.json.error.code, 'INVALID_UPLOAD')
+
+  res = await uploadAvatar(account.token, Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'), {
+    filename: 'evil.svg',
+    contentType: 'image/svg+xml',
+  })
+  assert.equal(res.status, 415)
+  assert.equal(res.json.error.code, 'UNSUPPORTED_AVATAR')
+  assert.equal(avatarBlobs.size, 0)
+  assert.equal(mockDb.users[0].avatar_url, null)
+
+  const tooBig = Buffer.alloc(2 * 1024 * 1024 + 1, 0)
+  tooBig[0] = 0xff
+  tooBig[1] = 0xd8
+  tooBig[2] = 0xff
+  res = await uploadAvatar(account.token, tooBig, { filename: 'big.jpg', contentType: 'image/jpeg' })
+  assert.equal(res.status, 413)
+  assert.equal(res.json.error.code, 'AVATAR_TOO_LARGE')
+  assert.equal(avatarBlobs.size, 0)
+  assert.equal(mockDb.users[0].avatar_url, null)
+})
+
+test('头像上传：存 Blob，库里存相对地址，接口返回绝对 URL，评论带作者头像，可公开读取', async () => {
+  const account = await login('o-avatar')
+  const named = await call('/auth/me', { method: 'PUT', token: account.token, body: { name: '小满' } })
+  assert.equal(named.status, 200)
+
+  const uploaded = await uploadAvatar(account.token, PNG_BYTES, { filename: 'me.png', contentType: 'image/png' })
+  assert.equal(uploaded.status, 200)
+  const avatarUrl = uploaded.json.user.avatarUrl
+  assert.match(avatarUrl, /^https:\/\/www\.nognor\.com\/api\/avatars\/[a-f0-9]{32}\.png$/)
+  const path = new URL(avatarUrl).pathname
+  const file = path.split('/').pop()
+  assert.equal(uploaded.json.user.name, '小满')
+  assert.equal(mockDb.users[0].avatar_url, path)
+  assert.equal(mockDb.users[0].name, '小满')
+  assert.deepEqual(avatarBlobs.get(`avatars/${file}`), PNG_BYTES)
+  assert.equal(uploaded.text.includes(PNG_BYTES.toString('base64')), false)
+
+  const { verifyToken } = await import('../lib/jwt.js')
+  const payload = verifyToken(uploaded.json.token, process.env.JWT_SECRET)
+  assert.equal(payload.sub, mockDb.users[0].id)
+  assert.equal(payload.name, '小满')
+
+  // 旧 token 仍然有效，/auth/me 从数据库读到新头像的绝对地址。
+  const me = await call('/auth/me', { token: account.token })
+  assert.equal(me.status, 200)
+  assert.equal(me.json.user.avatarUrl, avatarUrl)
+
+  // 测试直接挂 Express（没有 EdgeOne 的 /api 前缀剥离）；本地 dev-api 也把 app 挂在 /api 上。
+  const raw = await realFetch(`${baseUrl}${path.replace(/^\/api/, '')}`)
+  assert.equal(raw.status, 200)
+  assert.equal(raw.headers.get('content-type'), 'image/png')
+  assert.match(raw.headers.get('cache-control'), /immutable/)
+  assert.equal(raw.headers.get('x-content-type-options'), 'nosniff')
+  assert.deepEqual(Buffer.from(await raw.arrayBuffer()), PNG_BYTES)
+
+  const token = uploaded.json.token
+  const posted = await call('/comments', {
+    method: 'POST',
+    token,
+    body: { postSlug: 'avatar-post', body: '带头像的评论', clientId: 'avatar-comment-1' },
+  })
+  assert.equal(posted.status, 201)
+  assert.equal(posted.json.comment.authorName, '小满')
+  assert.equal(posted.json.comment.authorAvatarUrl, avatarUrl)
+
+  const listed = await call('/comments?post=avatar-post')
+  assert.equal(listed.status, 200)
+  assert.equal(listed.json.comments[0].authorAvatarUrl, avatarUrl)
+
+  for (const badPath of ['/avatars/not-a-file.png', '/avatars/../users.png', '/avatars/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png']) {
+    const missing = await realFetch(`${baseUrl}${badPath}`)
+    assert.equal(missing.status, 404, badPath)
+  }
+})
+
+test('换头像：新文件生效并清理旧 Blob；存储或数据库失败不伪装成功', async () => {
+  const account = await login('o-avatar-replace')
+  const first = await uploadAvatar(account.token, PNG_BYTES, { filename: 'first.png', contentType: 'image/png' })
+  assert.equal(first.status, 200)
+  const firstUrl = first.json.user.avatarUrl
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('test-jpeg-body')])
+  const second = await uploadAvatar(account.token, jpeg, { filename: 'second.jpg', contentType: 'image/jpeg' })
+  assert.equal(second.status, 200)
+  assert.match(second.json.user.avatarUrl, /\.jpg$/)
+  assert.notEqual(second.json.user.avatarUrl, firstUrl)
+  assert.equal(avatarBlobs.size, 1)
+  const publicPath = (value) => new URL(value).pathname.replace(/^\/api/, '')
+  const oldRaw = await realFetch(`${baseUrl}${publicPath(firstUrl)}`)
+  assert.equal(oldRaw.status, 404)
+  const newRaw = await realFetch(`${baseUrl}${publicPath(second.json.user.avatarUrl)}`)
+  assert.equal(newRaw.status, 200)
+  assert.equal(newRaw.headers.get('content-type'), 'image/jpeg')
+  assert.deepEqual(Buffer.from(await newRaw.arrayBuffer()), jpeg)
+
+  avatarStoreFail = true
+  const failed = await uploadAvatar(second.json.token, PNG_BYTES)
+  assert.equal(failed.status, 503)
+  assert.equal(failed.json.error.code, 'STORAGE_UNAVAILABLE')
+  assert.equal(mockDb.users[0].avatar_url, new URL(second.json.user.avatarUrl).pathname)
+  const down = await realFetch(`${baseUrl}${publicPath(second.json.user.avatarUrl)}`)
+  assert.equal(down.status, 503)
+})
+
+test('外站头像（GitHub）原样保留，不当作站内 Blob 删除或改写', async () => {
+  const { signToken } = await import('../lib/jwt.js')
+  const avatar = 'https://avatars.githubusercontent.com/u/12345?v=4'
+  const row = {
+    id: newId(),
+    github_id: 23456,
+    login: 'gh-avatar',
+    name: '外部头像',
+    avatar_url: avatar,
+    wechat_openid: null,
+    created_at: new Date().toISOString(),
+  }
+  mockDb.users.push(row)
+  const token = signToken({ sub: row.id, login: row.login, name: row.name }, process.env.JWT_SECRET, 3600)
+  const me = await call('/auth/me', { token })
+  assert.equal(me.json.user.avatarUrl, avatar)
+  const posted = await call('/comments', {
+    method: 'POST',
+    token,
+    body: { postSlug: 'gh-avatar-post', body: '外部头像评论', clientId: 'gh-avatar-1' },
+  })
+  assert.equal(posted.status, 201)
+  assert.equal(posted.json.comment.authorAvatarUrl, avatar)
 })

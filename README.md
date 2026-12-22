@@ -34,7 +34,7 @@
 ## 技术栈
 
 Vue 3 · TypeScript · Vite 8 · Vue Router 5 · Pinia 4 · Element Plus（按需引入）· SCSS · markdown-it · Shiki · sharp · highlight.js
-后端：EdgeOne Node Functions（Express）· EdgeOne Makers Models（AI 聊天）· PostgreSQL（Supabase Data API 或 EdgeOne Makers，由服务端环境变量选择）
+后端：EdgeOne Node Functions（Express）· EdgeOne Makers Models（AI 聊天）· PostgreSQL（EdgeOne Makers 托管，绑定项目后自动注入连接信息）
 
 ## 功能
 
@@ -79,7 +79,7 @@ pnpm typecheck    # 只做类型检查
 
 需要 Node 22+、pnpm 11+（本地构建；线上 EdgeOne 函数运行时是 Node 20）。
 
-后端环境变量写在本机 `.env.local`（已被 `.gitignore` 忽略，模板见 `.env.example`）：`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`JWT_SECRET`、`SITE_URL`、`MAKERS_MODELS_KEY`（AI 聊天必需；`AI_BASE_URL` / `AI_MODEL` 可选，默认 EdgeOne Models 网关与 `@makers/deepseek-flash`）；数据库二选一：`SUPABASE_URL` + `SUPABASE_SECRET_KEY` 或 `MY_PG_URL` + `MY_PG_SECRET_KEY`；微信小程序登录另需 `WECHAT_APPID` + `WECHAT_APP_SECRET`。它们只放服务端环境变量，**不要**加 `VITE_` 前缀；线上的同名变量配在 EdgeOne 控制台。
+后端环境变量写在本机 `.env.local`（已被 `.gitignore` 忽略，模板见 `.env.example`）：`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`JWT_SECRET`、`SITE_URL`、`MAKERS_MODELS_KEY`（AI 聊天必需；`AI_BASE_URL` / `AI_MODEL` 可选，默认 EdgeOne Models 网关与 `@makers/deepseek-flash`）；数据库用已绑定到项目的 EdgeOne Makers PostgreSQL，平台自动注入 `MY_PG_URL` + `MY_PG_SECRET_KEY`（服务端密钥，只用 `MY_PG_SECRET_KEY`）；`SUPABASE_URL` + `SUPABASE_SECRET_KEY` 仅作为旧数据源的回退，两者都配时优先 `MY_PG_*`；微信小程序登录另需 `WECHAT_APPID` + `WECHAT_APP_SECRET`。它们只放服务端环境变量，**不要**加 `VITE_` 前缀；线上的同名变量配在 EdgeOne 控制台。
 
 ### 构建两个版本
 
@@ -130,7 +130,7 @@ docs/           ai-chat.md：AI 聊天的接入、L1/L2 防护与实测记录；
 - **线上站点**：EdgeOne Makers，推送 `main` 自动构建（`pnpm build:only`，输出 `dist`）并部署到 https://www.nognor.com/ ，`cloud-functions/` 里的 Node 函数与静态产物一并上线（`/api/*` → `cloud-functions/api/[[default]].js`）。
 - **微信小程序**：独立源码目录 `../blog-miniprogram`，复用上述后端；先执行数据库迁移和微信环境变量配置，再发布读取微信字段的后端，具体顺序见 `docs/wechat-miniprogram.md`。
 - **旧地址**：`.github/workflows/deploy.yml` 只往 GitHub Pages 发一个跳转页（脚本把 `/Blog/*` 映射到新站对应路径）；同一个 workflow 的 verify job 会构建两版并跑 `pnpm check:parity`，不一致就让 CI 失败。
-- **保活**：`.github/workflows/keepalive.yml` 每天（北京时间 11:17）请求一次 `https://www.nognor.com/api/comments?post=types-saved-me-four-times`，让 Supabase 免费项目保持活跃（连续 7 天没有活动会被暂停）。
+- **数据库**：EdgeOne Makers 托管的 PostgreSQL，已在控制台创建并绑定到项目（别名 `MY_PG`）；部署后函数自动拿到 `MY_PG_URL` / `MY_PG_SECRET_KEY`。建表脚本 `db/schema.sql` 已在数据库的 SQL 编辑器里执行过。
 
 ## 为什么值得看
 

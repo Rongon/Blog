@@ -3,9 +3,9 @@
  *
  * 【它是什么】
  * 只做一件事：把原来放在 Supabase 里的「登录 + 评论」搬到自己写的接口里，
- * 数据存进 PostgreSQL —— 现在用的是 Supabase 托管的 PostgreSQL（通过
- * @supabase/postgrest-js 的 HTTPS Data API 访问），但只把 Supabase 当数据库用：
- * 不用 Supabase Auth，也不依赖 RLS 策略。
+ * 数据存进 PostgreSQL —— 用的是 EdgeOne Makers 托管的 PostgreSQL（通过
+ * @edgeone/makers-pg 的 HTTPS Data API 访问），只把它当数据库用：
+ * 不用 Supabase Auth，也不依赖 RLS 策略。未配置 MY_PG_* 时回退到 Supabase（同样只当数据库用）。
  *
  * 【路由前缀】这个文件所在的目录名是 api，EdgeOne 框架模式会把 /api 前缀剥掉，
  * 所以这里写的路由都不带 /api（本地开发脚本会把整个 app 挂到 /api 上，两边一致）。

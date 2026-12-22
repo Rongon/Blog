@@ -7,7 +7,7 @@
  *
  * 环境变量放 .env.local（已被 .gitignore 的 *.local 忽略）：
  *   GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET / JWT_SECRET / SITE_URL
- *   SUPABASE_URL / SUPABASE_SECRET_KEY
+ *   MY_PG_URL / MY_PG_SECRET_KEY（参考 .env.example；旧的 SUPABASE_* 仅作回退）
  */
 import process from 'node:process'
 import { existsSync } from 'node:fs'
